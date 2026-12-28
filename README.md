@@ -1,20 +1,32 @@
-# MacFan 1.0.0 · Build 21
+# MacFan
 
-MacFan uses the MacBook Pro’s built-in microphone to find opportunities for extra cooling on your lap. macOS sets the baseline. When the Mac needs cooling and sustained sound in the room can cover a small increase, Adaptive briefly raises both fans. It returns control to macOS when the masking disappears. Music, speech, another computer and other sounds are treated alike.
+MacFan uses the built-in microphone to decide when your MacBook Pro can move more air without a noticeable increase in fan noise. If the Mac is warm and music, conversation or another computer’s fan can cover the extra sound, **Adaptive** briefly speeds up both fans above the macOS baseline. When the room quiets down, macOS takes over again.
 
-This local release supports the 14-inch 2021 M1 Max MacBook Pro (`MacBookPro18,4`). It uses one shared Core ML model and a local acoustic profile. No listening ratings or external microphone are required.
+**1.0.0 · Build 21** · 14-inch MacBook Pro (2021, M1 Max, `MacBookPro18,4`) only · macOS 14 or later
+
+![MacFan in Observe mode showing both fan speeds, the temperature forecast and a room spectrum. The microphone detects too little background sound for a boost.](docs/macfan-observe.jpg)
+
+*Observe previews the decision while macOS controls both fans. Here, even with the Mac running warm, the room is too quiet for a boost.*
+
+| Mode | What to expect |
+| --- | --- |
+| **Observe** | See live temperatures, fan speeds and the reason for each recommendation. MacFan sends no fan commands. |
+| **Calibrate** | Measure your fans once in a quiet room. The built-in mic is enough. No listening ratings are needed. |
+| **Adaptive** | Allow boosts of up to 15 seconds with an estimated limit of 0.6 dB above the current sound. |
+| **System** | Return fan control to macOS and stop automatic boosts. |
+
+MacFan estimates the sound change at the microphone. You may still hear a change in pitch. Tests so far [haven’t established a cooler case](#verification-and-limits).
 
 ## Start here
 
-[Build the local app](#build-the-local-app) before first use.
+**Build from source.** This release has no notarized app download. You’ll need Xcode and an Apple Development signing identity to [build the local app](#build-the-local-app). Adaptive and automatic calibration require administrator approval to install the fan helper.
 
-1. Select **System** in the previous build, wait for confirmed automatic control and quit that copy. Open `~/Applications/MacFan.app`. Allow microphone access if prompted. Each launch starts in **Observe**, which sends no fan commands.
-2. Click **Install Helper…** and approve the administrator prompt. The helper checks the exact app signature and installing account. Switching accounts requires installing for that account after the previous user returns to System.
-3. If **Fan measurements loaded** appears with a valid room measurement, skip calibration. The migrated M1 Max profile works unchanged. Its old ratings are archived and have no effect on cooling.
-4. On a new account, choose **Calibrate → Built-in mic only → Start Automatic Fan Calibration**. Keep the Mac idle in a quiet room with the vents clear. The first fan test briefly runs at full speed. A successful sweep saves the measurements automatically. Select **Open Observe**.
-5. Choose **Adaptive** after the first prediction. It needs a minute of fresh telemetry before boosting. Choose **System** to give control back to macOS. Quit to stop microphone access.
+1. Open `~/Applications/MacFan.app` and allow microphone access. Each launch starts in **Observe**.
+2. Click **Install Helper…** and approve the administrator prompt. The helper checks the exact app signature and installing account.
+3. Choose **Calibrate → Built-in mic only → Start Automatic Fan Calibration**. Leave the Mac idle with the vents clear. **The first test briefly runs both fans at full speed.** Allow about three minutes plus cooldowns. Skip this step if you see **Fan measurements loaded** with a valid room measurement.
+4. Select **Open Observe**, then choose **Adaptive** after the first prediction. MacFan needs a minute of fresh readings before it can boost. Select **System** to return control to macOS. Quit to stop microphone access.
 
-Observe and Adaptive process the built-in microphone locally and save no audio. A calibration you start records the selected microphones on the Mac. Cancelled, incomplete or rejected runs leave your previous profile intact.
+**Privacy.** Observe and Adaptive process microphone input locally and save no audio. Calibration [saves recordings](#saved-data) on your Mac, including room audio. Cancelled, incomplete or rejected runs leave your previous profile intact. The shared Core ML model uses your local profile. Earlier listening ratings have no effect on cooling.
 
 ## How Adaptive chooses an increase
 
@@ -64,20 +76,22 @@ Use **Show Decision Log** in Observe or Adaptive. Local files are `~/Library/App
 
 ## Build the local app
 
-Requires macOS 14+, Apple Silicon and Xcode's Swift toolchain.
+Run these commands from the repository root. If you’re updating, select **System** in the previous copy, confirm automatic control and quit it first.
 
 ```bash
 ./scripts/build-app.sh
 open "$HOME/Applications/MacFan.app"
 ```
 
-Return to **System**, confirm automatic control and quit MacFan before running the update. The script stages a verified replacement and updates the same `~/Applications/MacFan.app`. It removes the temporary compiler cache and staged previous copy on success. It leaves existing beta folders alone. `MACFAN_BUILD_DIR` overrides the destination.
+The script stages a verified replacement and updates the same `~/Applications/MacFan.app`. It removes the temporary compiler cache and staged previous copy on success. It leaves existing beta folders alone. `MACFAN_BUILD_DIR` overrides the destination.
 
 Set `MACFAN_RUN_TESTS=1` to test the release before installing it. The update verifies a local copy of the previous bundle without Finder metadata. The installer applies the same check to the staged app before installing the helper.
 
 Local updates use the single Apple Development identity in your keychain. Set `MACFAN_SIGN_IDENTITY` to a certificate fingerprint to select a specific identity. Explicit `-` signing is for isolated ad hoc tests. The script checks that a replacement satisfies the previous certificate-signed app’s designated requirement. Moving from an ad hoc beta may prompt for microphone access again. The helper still checks the exact app signature, so changed builds require administrator approval to update its policy. These local builds are not notarized. Only the shared Core ML model is packaged.
 
 ## Helper installation and control
+
+When switching accounts, have the previous user select **System** and confirm automatic control before installing the helper for the new account.
 
 The local installer copies a signed helper into `/Library/PrivilegedHelperTools/com.macfan.helper/` and registers `/Library/LaunchDaemons/com.macfan.helper.plist`. It pins the exact app signature and installing user ID in a root-owned policy. The app independently pins the helper signature. XPC sender checks use [NSXPCConnection code-signing requirements](https://developer.apple.com/documentation/foundation/nsxpcconnection/setcodesigningrequirement(_:)).
 
