@@ -1,0 +1,79 @@
+# Build artifacts
+.build/
+build/
+DerivedData/
+*.xcworkspace
+xcuserdata/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+venv/
+env/
+.env
+
+# Training data (large files)
+TrainingPipeline/data/
+TrainingPipeline/models/
+TrainingPipeline/*.log
+
+# Core ML models (large)
+*.mlpackage/
+!MacFanApp/Resources/FanPolicy.mlpackage/
+*.mlmodel/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Temporary files
+*.tmp
+*.temp
+
+# Calibration profiles (user data)
+MacFanApp/Resources/FanPolicy.json
+AdaptiveProfile.json
+~/Library/Application Support/MacFan/
+
+# Xcode
+*.xcuserstate
+project.xcworkspace/
+
+# Local calibration, telemetry, recordings and reports
+Calibration/
+Decisions/
+*.caf
+*.wav
+*.m4a
+*.jsonl
+session.json
+listening-ratings.json
+user_feedback.json
+calibration.json
+FanPolicy.json
+*.mlmodel
+!MacFanApp/Resources/FanPolicy.mlpackage/Data/com.apple.CoreML/model.mlmodel
+*.mlmodelc/
+*.app/
+*.dSYM/
+*.xcresult/
+*.xcarchive/
+*.p12
+*.p8
+*.pem
+*.key
+.env.*
+.venv/

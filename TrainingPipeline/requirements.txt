@@ -1,0 +1,28 @@
+# MacFan Training Pipeline Dependencies
+
+# Core ML / Deep Learning
+torch>=2.2.0
+coremltools>=8.0
+torchvision>=0.17.0
+
+# Audio Processing
+librosa>=0.10.0
+scipy>=1.11.0
+soundfile>=0.12.0
+
+# Data Processing
+numpy>=1.24.0
+pandas>=2.0.0
+pyyaml>=6.0
+
+# Scientific Computing
+scikit-learn>=1.3.0
+control>=0.9.0  # For control systems (if available)
+
+# Visualization
+matplotlib>=3.7.0
+seaborn>=0.12.0
+
+# Utilities
+tqdm>=4.65.0
+rich>=13.0.0

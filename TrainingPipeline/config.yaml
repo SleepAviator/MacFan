@@ -1,0 +1,136 @@
+# MacFan Training Configuration
+
+# Model Architecture
+model:
+  # Audio branch (TCN)
+  audio_branch:
+    channels: 64
+    num_blocks: 3
+    dilations: [1, 2, 4]
+    kernel_size: 3
+    dropout: 0.1
+
+  # Telemetry branch (TCN)
+  telemetry_branch:
+    channels: 32
+    num_blocks: 3
+    dilations: [1, 2, 4]
+    kernel_size: 3
+    dropout: 0.1
+
+  # Fusion
+  fusion:
+    hidden_dims: [128, 64]
+    dropout: 0.1
+
+  # Output heads
+  heads:
+    fan_targets: 2
+    ambient_estimate: 40
+    fan_contribution: 80  # 2 * 40
+    uncertainty: 2
+
+# Input specifications (must match Swift)
+input_spec:
+  mic_features: [1, 40, 100]      # (batch, mel_bands, frames)
+  temp_history: [1, 12, 60]       # (batch, sensors, time)
+  rpm_history: [1, 2, 60]         # (batch, fans, time)
+  prev_commands: [1, 2, 10]       # (batch, fans, history)
+  calibration: [1, 2, 40]         # (batch, fans, mel_bands)
+
+# Audio processing (must match Swift AudioFeatureExtractor)
+audio:
+  sample_rate: 16000
+  fft_size: 512
+  hop_size: 160           # 10ms
+  mel_bands: 40
+  frame_count: 100        # 1 second
+  fmin: 0
+  fmax: 8000
+  log_floor: -100.0
+
+# Sensor configuration
+sensors:
+  temperature_count: 12
+  fan_count: 2
+  history_length: 60      # seconds at 1Hz
+  command_history_length: 10
+
+# Calibration
+calibration:
+  sweep_steps: [0.25, 0.5, 0.75, 1.0]
+  step_duration: 30.0     # seconds
+  silence_duration: 30.0  # seconds
+
+# Thermal guard
+thermal:
+  guard_threshold: 90.0   # °C
+  validated_range: [0.0, 95.0]
+
+# Training
+training:
+  # Data splits
+  validation_split: 0.2
+  test_split: 0.1
+  split_by: "session"     # Prevent leakage
+
+  # Controller training
+  controller:
+    horizon: 30           # Prediction horizon (seconds)
+    dt: 1.0               # Control timestep
+    warmup_penalty: 10.0  # Penalty for fan speed changes
+    comfort_weight: 1.0   # Weight for comfort (negative warmth)
+    uncertainty_gate: 0.5 # Max uncertainty for boost
+
+  # Policy training (behavior cloning)
+  policy:
+    epochs: 200
+    batch_size: 32
+    learning_rate: 1e-3
+    weight_decay: 1e-5
+    scheduler: "cosine"
+    warmup_epochs: 10
+    gradient_clip: 1.0
+    loss_weights:
+      fan_targets: 1.0
+      ambient_estimate: 0.5
+      fan_contribution: 0.5
+      uncertainty: 0.3
+
+  # Hardware
+  device: "mps"           # mps, cuda, cpu
+  num_workers: 4
+  pin_memory: true
+
+# Export
+export:
+  compute_units: "cpuAndNeuralEngine"  # cpuAndNeuralEngine, cpuOnly, neuralEngine
+  precision: "FP16"                    # FP16, FP32
+  minimum_deployment_target: "macOS14"
+  convert_to_mlprogram: true
+
+# Validation
+validation:
+  # Test scenarios
+  test_scenarios:
+    - "unseen_room"
+    - "fan_transitions"
+    - "gain_changes"
+    - "abrupt_silence"
+    - "external_fan"
+    - "air_conditioner"
+    - "speech"
+
+  # Metrics
+  metrics:
+    - "fan_target_mae"
+    - "ambient_spectral_distance"
+    - "self_consistency"  # Fan increase != background increase
+    - "comfort_improvement"
+    - "inference_latency_ms"
+    - "neural_engine_utilization"
+
+# Power budget
+power:
+  max_additional_watts: 1.0
+  measurement_duration: 60.0  # seconds
