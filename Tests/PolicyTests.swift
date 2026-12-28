@@ -129,7 +129,7 @@ final class PolicyTests: XCTestCase {
     }
 
     func testStrongerMaskMustPersistAndDipImmediatelyLowersBothTargets() throws {
-        let p = try policy(), base = snapshot([2890, 3121])
+        let p = try policy(), base = snapshot([2317, 2502])
         var c = AdaptiveController(policy: p)
         var sample = base
         var low = [Int]()
@@ -137,7 +137,7 @@ final class PolicyTests: XCTestCase {
         for tick in 0...35 {
             // One spike, then sustained sound, a dip and a second sustained rise.
             let stronger = tick == 10 || (12...21).contains(tick) || tick >= 23
-            let output = fixture(p, noise: stronger ? 14 : 4)
+            let output = fixture(p, noise: stronger ? 14 : 3.35)
             let action = c.evaluate(output, snapshot: sample, now: Double(tick)/2, thermalPressure: false)
             if tick < 8 {
                 guard case .automatic = action else { return XCTFail("Early boost") }
@@ -150,7 +150,7 @@ final class PolicyTests: XCTestCase {
             XCTAssertLessThanOrEqual(try XCTUnwrap(c.estimatedChangeDB), 0.6)
             if tick == 11 {
                 low = rpm
-                XCTAssertGreaterThan(try XCTUnwrap(c.estimatedChangeDB), 0.59)
+                XCTAssertLessThanOrEqual(try XCTUnwrap(c.guardedChangeDB), 0.6)
             }
             if (12...19).contains(tick) || (22...30).contains(tick) {
                 XCTAssertEqual(rpm, low)
@@ -249,7 +249,7 @@ final class PolicyTests: XCTestCase {
             _ = c.evaluate(fixture(p, noise: 0), snapshot: s, now: Double(t), thermalPressure: false)
         }
         let warm = try await model.predict(policy: p, input: input, context: c.context)
-        let cap = p.incrementalLimit(budget: p.roomBudget(for: warm), context: c.context)
+        let cap = p.speedLimits(budget: p.roomBudget(for: warm), context: c.context).command
         XCTAssertGreaterThan(cap, 0.52)
         XCTAssertEqual(warm.leftTarget, cap, accuracy: 0.001)
         let ownSound = try prepared(s, p.spectra[1].map { Array(repeating: $0, count: 100) }, p.contrast)
@@ -341,7 +341,169 @@ final class PolicyTests: XCTestCase {
             }
             XCTAssertLessThanOrEqual(try XCTUnwrap(c.estimatedChangeDB), p.changeBudgetDB)
         }
-        XCTAssertGreaterThan(try XCTUnwrap(c.estimatedChangeDB), 0.59)
+        XCTAssertGreaterThan(try XCTUnwrap(c.guardedChangeDB), 0.59)
+    }
+
+    func testAcknowledgedOvershootTrimsOneFanAndRecoversSlowly() throws {
+        let p = try policy(), output = fixture(p, noise: 6)
+        let base = [3467, 3745]
+        var c = AdaptiveController(policy: p)
+        let prep = TensorPreparator(maxRPM: p.maxRPM)
+        var target = base
+        func step(_ tick: Int, error: [Int] = [0, 0]) throws -> [Int] {
+            let before = target
+            let fans = FanReading(leftActualRPM: before[0] + error[0], rightActualRPM: before[1] + error[1],
+                                  leftTargetRPM: before[0], rightTargetRPM: before[1])
+            let sample = SensorSnapshot(temperatures: snapshot().temperatures, fans: fans)
+            let action = c.evaluate(output, snapshot: sample, now: Double(tick)/2, thermalPressure: false)
+            guard case .boost(let values) = action else {
+                XCTFail("Unexpected handback at \(tick)")
+                return before
+            }
+            XCTAssertLessThanOrEqual(try XCTUnwrap(c.guardedChangeDB), p.changeBudgetDB)
+            target = prep.normalizedToRPM(values)
+            XCTAssertTrue(zip(target, base).allSatisfy { $0 > $1 })
+            c.didAcknowledgeCommand()
+            return target
+        }
+        for tick in 0...8 {
+            _ = c.evaluate(output, snapshot: snapshot(base), now: Double(tick)/2, thermalPressure: false)
+        }
+        c.didPrepareBaseline()
+        _ = try step(9)
+        XCTAssertNil(c.measuredSpeedChangeDB)
+        let full = try step(10)
+        let corrected = try step(11, error: [80, -20])
+        XCTAssertLessThanOrEqual(try XCTUnwrap(c.measuredSpeedChangeDB), 0.6)
+        XCTAssertEqual(c.rpmReserve, [90, 75])
+        XCTAssertEqual(corrected, [full[0] - 15, full[1]])
+        let entry = InferenceLogEntry(mode: .adaptive, event: .acknowledged, reason: "test", controller: c,
+                                      snapshot: snapshot(full), output: output, applied: prep.rpmToNormalized(corrected))
+        XCTAssertEqual(entry.rpmReserve, [90, 75])
+        XCTAssertEqual(entry.measuredSpeedChangeDB, c.measuredSpeedChangeDB)
+        var stuck = c
+        let high = FanReading(leftActualRPM: full[0] + 200, rightActualRPM: full[1],
+                              leftTargetRPM: corrected[0], rightTargetRPM: corrected[1])
+        let reading = SensorSnapshot(temperatures: snapshot().temperatures, fans: high)
+        let reference = c.context.reference
+        guard case .automatic(let reason) = stuck.evaluate(output, snapshot: reading, now: 6, thermalPressure: false)
+        else { return XCTFail("The first excessive reading must restore automatic mode") }
+        XCTAssertTrue(reason.contains("sound limit"))
+        XCTAssertEqual(stuck.decisionReference, reference)
+        XCTAssertNil(stuck.guardedChangeDB)
+        stuck.didRestoreAutomatic(at: 6)
+        for tick in 13...30 {
+            _ = stuck.evaluate(output, snapshot: snapshot(base), now: Double(tick)/2, thermalPressure: false)
+        }
+        XCTAssertEqual(stuck.rpmReserve, [75, 75])
+        XCTAssertNil(stuck.measuredSpeedChangeDB)
+        let recovering = try step(12, error: [0, 0])
+        XCTAssertEqual(recovering, [corrected[0] + 1, full[1]])
+        XCTAssertLessThan(try XCTUnwrap(c.measuredSpeedChangeDB), p.changeBudgetDB)
+        let right = try step(13, error: [0, 80])
+        XCTAssertEqual(right[1], full[1] - 15)
+        XCTAssertEqual(c.rpmReserve, [88, 90])
+        var mismatch = c
+        guard case .automatic(let why) = mismatch.evaluate(output, snapshot: snapshot(base),
+                                                           now: 7, thermalPressure: false)
+        else { return XCTFail("Unexpected change in hardware target must release") }
+        XCTAssertTrue(why.contains("target changed"))
+        guard case .automatic = c.evaluate(output, snapshot: snapshot(right, peak: 85), now: 7,
+                                            thermalPressure: false)
+        else { return XCTFail("Thermal holds take precedence over feedback") }
+    }
+
+    func testMaskCanDisappearBeforeNextFanReading() throws {
+        let p = try policy(), prep = TensorPreparator(maxRPM: p.maxRPM)
+        // Exercise both sides of the steep 50% gain-curve transition.
+        for base in [[2593, 2800], [2781, 3004], [2890, 3121], [3276, 3538], [3467, 3745]] {
+            var c = AdaptiveController(policy: p)
+            var sample = snapshot(base), target = base
+            for tick in 0...16 {
+                let action = c.evaluate(fixture(p, noise: 9), snapshot: sample, now: Double(tick)/2,
+                                        thermalPressure: false)
+                if tick < 8 { continue }
+                guard case .boost(let values) = action else { return XCTFail("Unexpected handback at \(base)") }
+                if tick == 8 { c.didPrepareBaseline(); continue }
+                target = prep.normalizedToRPM(values)
+                let worst = prep.rpmToNormalized(target.map { $0 + 75 }).max()!
+                let quiet = p.soundChangeDB(from: c.context.reference, to: worst, budget: 0)
+                XCTAssertEqual(quiet, try XCTUnwrap(c.guardedChangeDB), accuracy: 0.00001)
+                XCTAssertLessThanOrEqual(quiet, 0.6)
+                c.didAcknowledgeCommand()
+                sample = snapshot(target)
+            }
+            let fans = FanReading(leftActualRPM: target[0] + 72, rightActualRPM: target[1] + 52,
+                                  leftTargetRPM: target[0], rightTargetRPM: target[1])
+            let coast = SensorSnapshot(temperatures: sample.temperatures, fans: fans)
+            guard case .automatic = c.evaluate(fixture(p, noise: 0), snapshot: coast, now: 8.5, thermalPressure: false)
+            else { return XCTFail("Stop as soon as masking disappears") }
+            XCTAssertLessThanOrEqual(try XCTUnwrap(c.measuredSpeedChangeDB), 0.6)
+        }
+    }
+
+    func testSmallMaskedIncreaseSurvivesAutomaticRPMJitter() throws {
+        let p = try policy(), room = fixture(p, noise: 9)
+        var c = AdaptiveController(policy: p)
+        // The right fan sets the quiet reference. The left has about 15 RPM
+        // available at first, then about 39 RPM at the recorded baseline.
+        let tight = snapshot([3300, 3508]), base = snapshot([3276, 3508])
+        for tick in 0...8 {
+            guard case .automatic = c.evaluate(room, snapshot: tight, now: Double(tick)/2, thermalPressure: false)
+            else { return XCTFail("One fan lacks the minimum increase") }
+        }
+        guard case .boost = c.evaluate(room, snapshot: base, now: 4.5, thermalPressure: false)
+        else { return XCTFail("Valid sound history should survive an RPM fluctuation") }
+        c.didPrepareBaseline()
+        var changed = c
+        guard case .automatic = changed.evaluate(room, snapshot: tight, now: 5, thermalPressure: false)
+        else { return XCTFail("Recheck both baselines after helper preparation") }
+        guard case .boost(let values) = c.evaluate(room, snapshot: base, now: 5, thermalPressure: false)
+        else { return XCTFail("Expected a small, guarded increase") }
+        let rpm = TensorPreparator(maxRPM: p.maxRPM).normalizedToRPM(values)
+        XCTAssertTrue((25..<60).contains(rpm[0] - 3276))
+        XCTAssertGreaterThanOrEqual(rpm[1] - 3508, 25)
+        XCTAssertEqual(c.rpmReserve, [75, 75])
+        XCTAssertLessThanOrEqual(try XCTUnwrap(c.guardedChangeDB), 0.6)
+        c.didAcknowledgeCommand()
+        guard case .automatic = c.evaluate(fixture(p, noise: 0), snapshot: snapshot(rpm), now: 5.5, thermalPressure: false)
+        else { return XCTFail("A small increase still requires continuous masking") }
+    }
+
+    func testWaitingForHeadroomRetainsLowCapButNeverBypassesFreshEvidence() throws {
+        let p = try policy(), room = fixture(p, noise: 9), base = snapshot([3276, 3508])
+        var c = AdaptiveController(policy: p)
+        for tick in 0...16 {
+            let output = tick == 8 ? fixture(p, noise: 3.05) : room
+            let action = c.evaluate(output, snapshot: base, now: Double(tick)/2, thermalPressure: false)
+            guard case .automatic = action else { return XCTFail("An earlier tight cap must remain binding") }
+        }
+        var interrupted = c
+        guard case .boost = c.evaluate(room, snapshot: base, now: 8.5, thermalPressure: false)
+        else { return XCTFail("The low cap has aged out") }
+        for tick in 17...25 {
+            let sample = tick == 17 ? snapshot([3276, 3508], peak: 85) : base
+            guard case .automatic = interrupted.evaluate(room, snapshot: sample, now: Double(tick)/2, thermalPressure: false)
+            else { return XCTFail("Thermal holds must discard earlier evidence") }
+        }
+    }
+
+    func testReserveDoesNotReduceCoolingAwayFromSoundLimit() throws {
+        let p = try policy()
+        var c = AdaptiveController(policy: p)
+        let base = snapshot([2317, 2502])
+        for tick in 0...19 {
+            let action = c.evaluate(fixture(p), snapshot: base, now: Double(tick)/2, thermalPressure: false)
+            if tick < 14 { continue }
+            guard case .boost(let targets) = action else { return XCTFail("Expected sustained cooling") }
+            XCTAssertNil(c.measuredSpeedChangeDB, "Observe has no acknowledged speeds")
+            for (speed, maximum) in zip(targets, p.maxRPM) {
+                XCTAssertEqual(speed, c.context.reference + p.maxAdditionalFraction,
+                               accuracy: 1 / Float(maximum))
+            }
+            XCTAssertLessThanOrEqual(try XCTUnwrap(c.guardedChangeDB), p.changeBudgetDB)
+        }
+        XCTAssertGreaterThan(p.soundChangeDB(from: 0.75, to: 0.77, budget: 3), 0)
     }
 
     func testGPUPlaceholderIsExcludedAndPreventsBoost() throws {
@@ -487,6 +649,7 @@ final class PolicyTests: XCTestCase {
 @MainActor
 private final class Simulation: PolicySensors, HelperClientProtocol {
     let input: ModelInput
+    let prep: TensorPreparator
     var time = 0.0
     var history = 60
     var sensorError: MacFanError?
@@ -499,6 +662,7 @@ private final class Simulation: PolicySensors, HelperClientProtocol {
     var statusDelay = 0.0
     var begins = 0, restores = 0, commands = 0, recorded = 0, checks = 0
     init(_ p: PersonalPolicy) throws {
+        prep = TensorPreparator(maxRPM: p.maxRPM)
         input = try prepared(snapshot(), p.spectra[0].map { Array(repeating: $0 + 3.3, count: 100) }, p.contrast)
     }
     func getCurrentModelInput(calibration: [[Float]]) throws -> ModelInput? {
@@ -524,10 +688,13 @@ private final class Simulation: PolicySensors, HelperClientProtocol {
         if let commandError { throw commandError }
         XCTAssertTrue(left > 0.25 && left <= 0.75 && right > 0.25 && right <= 0.75)
         commands += 1
+        // Simulate the target readback required for a successful helper reply.
+        reading = snapshot(prep.normalizedToRPM([left, right]))
         return HelperResponse(success: true)
     }
     func restoreSystemControl() async throws -> Bool {
         restores += 1
+        if restoreConfirmed { reading = snapshot() }
         return restoreConfirmed
     }
     func getStatus() async throws -> HelperStatus {
@@ -926,6 +1093,7 @@ extension PolicyTests {
                     continue
                 }
                 buffer.appendCommand(values[0], values[1])
+                c.didAcknowledgeCommand()
                 target = prep.normalizedToRPM(values)
                 for i in 0..<2 { peakDelta[i] = max(peakDelta[i], target[i] - base.fans.targetRPMs[i]) }
                 peakDB = max(peakDB, try XCTUnwrap(c.estimatedChangeDB))

@@ -31,7 +31,7 @@ trusted_path "$service_dir"
 # Stage under a root-owned directory, then validate the sealed copy before executing anything.
 install_stage=$(mktemp -d /Library/PrivilegedHelperTools/.macfan-install.XXXXXX)
 trap 'rm -rf "$install_stage"' EXIT
-/usr/bin/ditto --noqtn "$app_source" "$install_stage/MacFan.app"
+/usr/bin/ditto --noqtn --norsrc --noextattr "$app_source" "$install_stage/MacFan.app"
 chown -R root:wheel "$install_stage"
 chmod -RN "$install_stage"
 chmod -R go-w "$install_stage"

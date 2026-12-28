@@ -1,14 +1,14 @@
-# MacFan Beta 6 · Build 17
+# MacFan 1.0.0 · Build 21
 
 MacFan uses the MacBook Pro’s built-in microphone to find opportunities for extra cooling on your lap. macOS sets the baseline. When the Mac needs cooling and sustained sound in the room can cover a small increase, Adaptive briefly raises both fans. It returns control to macOS when the masking disappears. Music, speech, another computer and other sounds are treated alike.
 
-This beta supports the 14-inch 2021 M1 Max MacBook Pro (`MacBookPro18,4`). It uses one shared Core ML model and a local acoustic profile. No listening ratings or external microphone are required.
+This local release supports the 14-inch 2021 M1 Max MacBook Pro (`MacBookPro18,4`). It uses one shared Core ML model and a local acoustic profile. No listening ratings or external microphone are required.
 
 ## Start here
 
 [Build the local app](#build-the-local-app) before first use.
 
-1. Select **System** in the previous build, wait for confirmed automatic control and quit that copy. Open `build/Beta-6/MacFan.app`. Allow microphone access if prompted. Each launch starts in **Observe**, which sends no fan commands.
+1. Select **System** in the previous build, wait for confirmed automatic control and quit that copy. Open `~/Applications/MacFan.app`. Allow microphone access if prompted. Each launch starts in **Observe**, which sends no fan commands.
 2. Click **Install Helper…** and approve the administrator prompt. The helper checks the exact app signature and installing account. Switching accounts requires installing for that account after the previous user returns to System.
 3. If **Fan measurements loaded** appears with a valid room measurement, skip calibration. The migrated M1 Max profile works unchanged. Its old ratings are archived and have no effect on cooling.
 4. On a new account, choose **Calibrate → Built-in mic only → Start Automatic Fan Calibration**. Keep the Mac idle in a quiet room with the vents clear. The first fan test briefly runs at full speed. A successful sweep saves the measurements automatically. Select **Open Observe**.
@@ -20,9 +20,13 @@ Observe and Adaptive process the built-in microphone locally and save no audio. 
 
 Twice a second, Core ML compares the microphone spectrum with the calibrated sound of the Mac’s fans at recent measured and commanded RPM. It subtracts a conservative estimate of fan power, looks for remaining sound across fan-sensitive bands and reserves 3 dB of margin. A short spike or a single loud tone cannot authorize a boost. Heat alone gives no extra speed.
 
-The recent five-second mean internal temperature or a five-second or two-minute forecast must reach 50°C. Both fans need at least 60 RPM of room above the higher of their measured and requested automatic speeds. After four seconds of consistent microphone evidence, MacFan takes the smallest supported increase from that interval and checks again after the helper establishes its baseline.
+The recent five-second mean internal temperature or a five-second or two-minute forecast must reach 50°C. Each fan needs at least 25 RPM of room above the higher of its measured and requested automatic speeds. Small RPM fluctuations can temporarily prevent a boost while valid microphone evidence remains available. After four seconds of consistent microphone evidence, MacFan takes the smallest supported increase from that interval and checks again after the helper establishes its baseline.
 
-Core ML and Swift independently limit the estimated rise in combined room and fan sound to **0.6 relative dB**. Beta 6 uses that full allowance once the thermal and masking checks pass. The additional speed is capped at eight percentage points of maximum RPM, with a gradual increase in that cap over the first 1 dB of masking beyond the reserve. The automatic sound reference stays fixed throughout the boost.
+Core ML and Swift independently limit the estimated rise in combined room and fan sound to **0.6 relative dB**. The additional speed is capped at eight percentage points of maximum RPM, with a gradual increase in that cap over the first 1 dB of masking beyond the reserve. The automatic sound reference stays fixed throughout the boost.
+
+MacFan checks each fan’s measured speed against its last acknowledged target. Before sending a command, it also checks that the fan speed plus a 75 RPM reserve fits the 0.6 dB limit even if the room returns to the quiet calibration level before the next reading. Larger errors raise that fan’s reserve to the overshoot plus 10 RPM. The reserve shrinks by at most 2 RPM per second during a boost and resets at handback. This can reduce the available boost near a steep section of the measured fan curve.
+
+The first estimate at measured RPM above 0.6 dB returns control to macOS. An unexpected target change of more than 5 RPM also ends control.
 
 Adaptive takes the lowest supported speed from the most recent four seconds. A quieter reading lowers the limit immediately. Four seconds of stronger sound can raise it again during the same boost. Losing the mask or dropping below 25 RPM of headroom on either fan ends the boost.
 
@@ -34,9 +38,11 @@ The GPU channels can intermittently report a 9.2°C placeholder. MacFan displays
 
 ## Verification and limits
 
-Run `swift test --build-system native` with Xcode on macOS. Tests use simulated hardware and skip local replay cases when private data is absent. See the [model export and replay instructions](TrainingPipeline/README.md).
+Version 1.0 retains the Build 20 fan policy. In four workload-matched comparisons on the 14-inch M1 Max, the change in mean CPU temperature differed by +0.05°C and GPU temperature by −0.15°C versus automatic control. The small sample and variation across windows leave the cooling benefit unconfirmed. Additional airflow does not guarantee a cooler case.
 
-The 0.6 dB ceiling applies to the estimated change at commanded RPM. Measured fan speeds can briefly exceed their targets, so actual sound can differ. The app does not measure bottom-case temperature. Calibration audio, listener profiles, development journals and live test reports stay local.
+Run `swift test --build-system native --scratch-path "$TMPDIR/MacFanTests"` with Xcode on macOS. Tests use simulated hardware and skip local replay cases when private data is absent. See the [model export and replay instructions](TrainingPipeline/README.md).
+
+Adaptive checks the 0.6 dB ceiling at the requested RPM and again with the overshoot reserve added. Physical speeds can still overshoot between checks. Sound at the listener can differ from the estimate. The app does not measure bottom-case temperature. Calibration audio, listener profiles, development journals and live test reports stay local.
 
 ## Automatic recovery
 
@@ -52,6 +58,7 @@ Use **Show Decision Log** in Observe or Adaptive. Local files are `~/Library/App
 
 - `wouldBoost` is a simulated recommendation in Observe. `preparing` indicates helper setup at the existing cooling baseline.
 - Only `acknowledged` records `acknowledgedRPM` after a successful target readback. Check subsequent `actualRPM` values to see how fast the fans actually ran.
+- `measuredSpeedChangeDB` estimates the change at the current measured speeds following the previous acknowledged command. `estimatedChangeDB` predicts the new target and `guardedChangeDB` uses quiet-room power and includes both margins in `rpmReserve`. All three use the same automatic reference for the boost.
 - `paused` gives the cause of the interruption. `resumed` marks the return to normal evaluation. Neither event issues a fan command.
 - `automatic` records why the controller declined or ended an increase. `restored` confirms the helper handed control back. `failed` reports an error. No decision record proves what the listener heard.
 
@@ -60,11 +67,15 @@ Use **Show Decision Log** in Observe or Adaptive. Local files are `~/Library/App
 Requires macOS 14+, Apple Silicon and Xcode's Swift toolchain.
 
 ```bash
-MACFAN_BUILD_DIR="$PWD/build/Beta-6" ./scripts/build-app.sh
-open build/Beta-6/MacFan.app
+./scripts/build-app.sh
+open "$HOME/Applications/MacFan.app"
 ```
 
-The main window and fan menu share state. The build script verifies a staged, ad-hoc signed app and retains the previous bundle in the selected output folder. With no override the folder defaults to `build/`. The backup is named after its previous build number. To roll back, return to System, quit the current app, open the earlier bundle and reinstall its helper if the signature has changed. SwiftPM packages only the shared `MacFanApp/Resources/FanPolicy.mlpackage`. The build rejects legacy personal models. This is a local development bundle without notarization. A bare Swift executable lacks the packaged microphone and helper setup.
+Return to **System**, confirm automatic control and quit MacFan before running the update. The script stages a verified replacement and updates the same `~/Applications/MacFan.app`. It removes the temporary compiler cache and staged previous copy on success. It leaves existing beta folders alone. `MACFAN_BUILD_DIR` overrides the destination.
+
+Set `MACFAN_RUN_TESTS=1` to test the release before installing it. The update verifies a local copy of the previous bundle without Finder metadata. The installer applies the same check to the staged app before installing the helper.
+
+Local updates use the single Apple Development identity in your keychain. Set `MACFAN_SIGN_IDENTITY` to a certificate fingerprint to select a specific identity. Explicit `-` signing is for isolated ad hoc tests. The script checks that a replacement satisfies the previous certificate-signed app’s designated requirement. Moving from an ad hoc beta may prompt for microphone access again. The helper still checks the exact app signature, so changed builds require administrator approval to update its policy. These local builds are not notarized. Only the shared Core ML model is packaged.
 
 ## Helper installation and control
 
@@ -73,7 +84,7 @@ The local installer copies a signed helper into `/Library/PrivilegedHelperTools/
 For terminal installation from the repository directory, use the following command.
 
 ```bash
-sudo ./scripts/install-helper.sh "$PWD/build/Beta-6/MacFan.app" "$(id -u)"
+sudo ./scripts/install-helper.sh "$HOME/Applications/MacFan.app" "$(id -u)"
 ```
 
 The helper enforces the following limits.
@@ -87,7 +98,7 @@ The helper enforces the following limits.
 Run the packaged read-only diagnostic without installing the service or writing to the fans.
 
 ```bash
-build/Beta-6/MacFan.app/Contents/Library/LaunchServices/MacFanHelper --inspect
+"$HOME/Applications/MacFan.app"/Contents/Library/LaunchServices/MacFanHelper --inspect
 ```
 
 To remove the helper, first select **System** and confirm restoration, then quit MacFan. Stop its service with `sudo launchctl bootout system/com.macfan.helper`. Do not remove the helper if `/Library/PrivilegedHelperTools/com.macfan.helper/active-session` remains: restart it with `sudo launchctl bootstrap system /Library/LaunchDaemons/com.macfan.helper.plist` to retry recovery. Once restoration is complete, its launch plist and helper directory can be removed; app recordings and calibration profiles are separate.
@@ -134,7 +145,7 @@ Sessions live under `~/Library/Application Support/MacFan/Calibration/<session U
 
 Data is not uploaded. Incomplete sessions are retained for inspection. CAF files preserve each device's delivered samples; per-buffer logs support clock-based alignment. No acoustic latency has been measured or compensated: Continuity transport and DSP can contribute unknown delay. Stream end times must be within 500 ms; this is a dropout/alignment tolerance, not a low-latency guarantee. Correlation-based acoustic alignment remains future work.
 
-Legacy rated sessions may include `listening-ratings.json` with measurement intervals and the source of each response. A successful guided calibration writes a private profile to `~/Library/Application Support/MacFan/AdaptiveProfile.json` by atomic replacement. It includes measured spectra, gains, band weights and the room response. New profiles store an empty ratings list. The helper cannot change these through its IPC interface. Beta 6 leaves earlier sessions and any legacy `calibration.json` untouched.
+Legacy rated sessions may include `listening-ratings.json` with measurement intervals and the source of each response. A successful guided calibration writes a private profile to `~/Library/Application Support/MacFan/AdaptiveProfile.json` by atomic replacement. It includes measured spectra, gains, band weights and the room response. New profiles store an empty ratings list. The helper cannot change these through its IPC interface. MacFan leaves earlier sessions and any legacy `calibration.json` untouched.
 
 ## Implementation
 

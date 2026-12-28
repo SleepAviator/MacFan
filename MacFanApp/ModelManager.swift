@@ -347,6 +347,7 @@ final class InferenceLoopManager {
                         guard response.success else {
                             throw MacFanError.helperCommandFailed(response.error ?? "Boost rejected.")
                         }
+                        controller.didAcknowledgeCommand()
                         sensors.recordCommand(left: targets[0], right: targets[1])
                         applied = targets
                         event = .acknowledged

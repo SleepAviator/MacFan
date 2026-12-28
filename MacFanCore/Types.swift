@@ -307,6 +307,9 @@ public struct InferenceLogEntry: Codable, Sendable {
     public let automaticReference: Float?
     public let incrementalLimit: Float?
     public let estimatedChangeDB: Float?
+    public let measuredSpeedChangeDB: Float?
+    public let guardedChangeDB: Float?
+    public let rpmReserve: [Int]?
     public let acknowledgedRPM: [Int]?
 
     public init(mode: OperationMode, event: Event, reason: String, controller: AdaptiveController,
@@ -326,9 +329,12 @@ public struct InferenceLogEntry: Codable, Sendable {
         maskingBudgetDB = output.map { controller.policy.roomBudget(for: $0) }
         effectiveLimit = controller.effectiveLimit
         heatLoad = output == nil ? nil : controller.context.heat
-        automaticReference = controller.incrementalLimit == nil ? nil : controller.context.reference
+        automaticReference = snapshot == nil ? nil : controller.decisionReference
         incrementalLimit = controller.incrementalLimit
         estimatedChangeDB = event == .acknowledged || event == .wouldBoost ? controller.estimatedChangeDB : nil
+        measuredSpeedChangeDB = snapshot == nil ? nil : controller.measuredSpeedChangeDB
+        guardedChangeDB = estimatedChangeDB == nil ? nil : controller.guardedChangeDB
+        rpmReserve = estimatedChangeDB == nil ? nil : controller.rpmReserve
         if event == .acknowledged, let applied {
             acknowledgedRPM = zip(applied, controller.policy.maxRPM).map {
                 Int((Double($0) * Double($1)).rounded())

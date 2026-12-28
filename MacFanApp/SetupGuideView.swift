@@ -13,9 +13,9 @@ struct SetupGuideView: View {
 
     private let pages: [Page] = [
         Page(title: "Welcome to MacFan", icon: "fan.fill",
-             introduction: "The goal is a cooler Mac on your lap, with extra fan noise you barely notice.",
+             introduction: "MacFan adds airflow when the built-in microphone detects enough background sound to mask a small increase in fan noise.",
              steps: [
-                ("Start in Observe", "This beta supports the 14-inch 2021 M1 Max MacBook Pro. Observe shows temperatures and fan speeds while macOS controls both fans."),
+                ("Start in Observe", "This version supports the 14-inch 2021 M1 Max MacBook Pro. Observe shows temperatures and fan speeds while macOS controls both fans."),
                 ("Check your profile", "If fan measurements are already loaded, skip calibration. Otherwise open Calibrate to measure this Mac’s fans."),
                 ("Come back whenever you like", "You can skip this introduction or turn off automatic reminders. The ? button always opens the guide again.")
              ]),

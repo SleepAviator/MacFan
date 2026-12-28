@@ -58,7 +58,10 @@ struct ContentView: View {
                 .foregroundStyle(.blue)
             Text("MacFan")
                 .font(.headline)
-            Text("Beta 6 · Build \(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "–")").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "–"
+            let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "–"
+            Text("\(version) · Build \(build)")
+                .font(.caption.weight(.medium)).foregroundStyle(.secondary)
             Spacer()
             if !state.showSetupGuide {
                 Button { state.openSetupGuide() } label: {
@@ -319,8 +322,15 @@ struct ContentView: View {
                             Text(String(format: "Fan reference %.1f%% · Cooling limit %.1f%%",
                                         100 * reference, 100 * ceiling))
                         }
-                        if let change = decision.estimatedChangeDB {
-                            Text(String(format: "Estimated sound change +%.2f dB", change))
+                        if let measured = decision.measuredSpeedChangeDB {
+                            Text(String(format: "Estimated at measured RPM +%.3f dB", measured))
+                                .foregroundStyle(measured > 0.6 ? Color.orange : Color.secondary)
+                        }
+                        if let change = decision.estimatedChangeDB, let guarded = decision.guardedChangeDB {
+                            Text(String(format: "Target +%.3f dB · Quiet room + reserve +%.3f dB", change, guarded))
+                        }
+                        if let reserve = decision.rpmReserve {
+                            Text("Overshoot reserve \(reserve[0]) / \(reserve[1]) RPM")
                         }
                         if let rpm = decision.acknowledgedRPM, let base = decision.baselineRPM {
                             Text("Requested above macOS +\(rpm[0] - base[0]) / +\(rpm[1] - base[1]) RPM")
