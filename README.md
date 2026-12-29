@@ -1,12 +1,16 @@
 # MacFan
 
-MacFan uses the built-in microphone to decide when your MacBook Pro can move more air without a noticeable increase in fan noise. If the Mac is warm and music, conversation or another computer’s fan can cover the extra sound, **Adaptive** briefly speeds up both fans above the macOS baseline. When the room quiets down, macOS takes over again.
+MacFan is a menu bar app that uses the built-in microphone to decide when your MacBook Pro can move more air without a noticeable increase in fan noise. If the Mac is warm and music, conversation or another computer’s fan can cover the extra sound, **Adaptive** briefly speeds up both fans above the macOS baseline. When the room quiets down, macOS takes over again.
 
 **1.0.0 · Build 21** · 14-inch MacBook Pro (2021, M1 Max, `MacBookPro18,4`) only · macOS 14 or later
 
-![MacFan in Observe mode showing both fan speeds, the temperature forecast and a room spectrum. The microphone detects too little background sound for a boost.](docs/macfan-observe.jpg)
+[Build from source](#build-the-local-app) · [First run](#start-here) · [MIT + No Claude license](LICENSE)
 
-*Observe previews the decision while macOS controls both fans. Here, even with the Mac running warm, the room is too quiet for a boost.*
+<p align="center">
+  <img src="docs/macfan-menu-bar.png" width="401" alt="MacFan’s menu bar panel in Observe mode showing fan speeds, temperatures and a room spectrum. The room is too quiet for a boost.">
+  <br>
+  <em>Observe previews the decision while macOS controls both fans.</em>
+</p>
 
 | Mode | What to expect |
 | --- | --- |
@@ -180,3 +184,7 @@ The 12 temperature model channels are now: hottest CPU, hottest GPU, the eight p
 ## Hardware validation still required
 
 No microphone recordings or fan commands are run by the build script. Validate simultaneous Continuity capture, permission denial, disconnect/reconnect, timing, gain stability and quiet-fan detectability on your iPhone before using it as a training reference. USB microphone tests cannot establish iPhone performance.
+
+## License
+
+Copyright © 2026 SleepAviator. MacFan is source-available under the [MIT + No Claude License (MITNC-1.0)](LICENSE). Section 2 excludes Anthropic and the related parties it defines. The license preserves independent users’ choice of tools for their own non-Anthropic purposes.
