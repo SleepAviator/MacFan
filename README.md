@@ -4,7 +4,9 @@ MacFan is a menu bar app that uses the built-in microphone to decide when your M
 
 **1.0.0 · Build 21** · 14-inch MacBook Pro (2021, M1 Max, `MacBookPro18,4`) only · macOS 14 or later
 
-[Build from source](#build-the-local-app) · [First run](#start-here) · [MIT + No Claude license](LICENSE)
+[**Download MacFan 1.0.0 (.dmg, 984 KB)**](https://github.com/SleepAviator/MacFan/releases/download/v1.0.0/MacFan-1.0.0-arm64.dmg) · [Release notes and SHA-256](https://github.com/SleepAviator/MacFan/releases/tag/v1.0.0) · [Build from source](#build-the-local-app) · [License](LICENSE)
+
+The download is ad hoc signed and has no Apple notarization. It failed the default Gatekeeper assessment. Read the [first-launch guidance](#start-here) before opening.
 
 <p align="center">
   <img src="docs/macfan-menu-bar.png" width="401" alt="MacFan’s menu bar panel in Observe mode showing fan speeds, temperatures and a room spectrum. The room is too quiet for a boost.">
@@ -23,9 +25,11 @@ MacFan estimates the sound change at the microphone. You may still hear a change
 
 ## Start here
 
-**Build from source.** This release has no notarized app download. You’ll need Xcode and an Apple Development signing identity to [build the local app](#build-the-local-app). Adaptive and automatic calibration require administrator approval to install the fan helper.
+**Install from the DMG.** No Xcode is required. Verify the [release checksum](https://github.com/SleepAviator/MacFan/releases/tag/v1.0.0) and review [Apple’s guidance for downloaded apps](https://support.apple.com/en-us/102445) if macOS blocks first launch. Stop if macOS reports damage or malware.
 
-1. Open `~/Applications/MacFan.app` and allow microphone access. Each launch starts in **Observe**.
+If updating, select **System**, confirm automatic control and quit your previous copy. Open the DMG, drag MacFan into **Applications** and eject the disk image.
+
+1. Open MacFan from Applications and allow microphone access. Each launch starts in **Observe**.
 2. Click **Install Helper…** and approve the administrator prompt. The helper checks the exact app signature and installing account.
 3. Choose **Calibrate → Built-in mic only → Start Automatic Fan Calibration**. Leave the Mac idle with the vents clear. **The first test briefly runs both fans at full speed.** Allow about three minutes plus cooldowns. Skip this step if you see **Fan measurements loaded** with a valid room measurement.
 4. Select **Open Observe**, then choose **Adaptive** after the first prediction. MacFan needs a minute of fresh readings before it can boost. Select **System** to return control to macOS. Quit to stop microphone access.
@@ -80,7 +84,7 @@ Use **Show Decision Log** in Observe or Adaptive. Local files are `~/Library/App
 
 ## Build the local app
 
-Run these commands from the repository root. If you’re updating, select **System** in the previous copy, confirm automatic control and quit it first.
+For a local build, use Xcode and an Apple Development signing identity. Run these commands from the repository root. If you’re updating, select **System** in the previous copy, confirm automatic control and quit it first.
 
 ```bash
 ./scripts/build-app.sh
