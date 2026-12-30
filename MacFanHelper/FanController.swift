@@ -28,6 +28,7 @@ final class FanController: @unchecked Sendable {
         let commandReply: ((NSData?, NSString?) -> Void)?
     }
     private var pendingReadback: TargetReadback?
+    private var acknowledgedRPM: [Int] = []
     private var needsRestore = false
     private var restoreReply: ((Bool, NSString?) -> Void)?
     private var restoreDeadline: Double = 0
@@ -44,11 +45,18 @@ final class FanController: @unchecked Sendable {
             initializationError = error
             logger.error("Hardware unavailable: \(error.localizedDescription, privacy: .public)")
         }
+        if needsRestore { startWatchdog() }
+    }
+
+    // Run independently of the client for the entire time we might own the
+    // fans, including crash recovery. No timer is needed between sessions.
+    private func startWatchdog() {
+        guard timer == nil else { return }
         let source = DispatchSource.makeTimerSource(queue: queue)
         source.schedule(deadline: .now(), repeating: .milliseconds(250), leeway: .milliseconds(20))
         source.setEventHandler { [weak self] in self?.watchdog() }
-        source.resume()
         timer = source
+        source.resume()
     }
 
     private func initializeHardware() throws {
@@ -102,22 +110,21 @@ final class FanController: @unchecked Sendable {
                 try self.requireFresh(validUntil)
                 guard UUID(uuidString: session) != nil else { throw self.failure("Invalid control session.") }
                 guard self.owner == nil, !self.needsRestore else { throw self.failure("Another control session is active.") }
-                try self.checkThermals(adaptive: adaptive)
+                try self.checkSafety(adaptive: adaptive)
                 let modes = try self.modeKeys.map { try self.hardware.smc.number($0) }
                 let unlocked = try self.hasUnlockKey && self.hardware.smc.number("Ftst") != 0
                 guard !unlocked, modes == [0, 0] else {
                     throw self.failure("Another fan utility has manual control. Return it to automatic mode first.")
                 }
                 let fans = try self.hardware.fans()
-                self.baseline = (0..<2).map { index in
-                    min(self.maximum[index], max(self.minimum[index], max(fans.actualRPMs[index], fans.targetRPMs[index])))
-                }
+                self.baseline = try fans.automaticFloor(minimum: self.minimum, maximum: self.maximum)
                 if adaptive && !AdaptiveController.permits(self.baseline, baseline: self.baseline, maxRPM: self.maximum) {
                     throw self.failure("Automatic cooling already exceeds the boost limit.")
                 }
                 // Durable recovery intent precedes the very first write. launchd restarts us after crashes.
                 try Data("restore-system-control\n".utf8).write(to: URL(fileURLWithPath: HelperConfiguration.recoveryPath), options: .atomic)
                 self.needsRestore = true
+                self.startWatchdog()
                 self.adaptive = adaptive
                 self.owner = owner
                 self.session = session
@@ -154,10 +161,16 @@ final class FanController: @unchecked Sendable {
                 guard left.isFinite, right.isFinite, (0...1).contains(left), (0...1).contains(right) else {
                     throw self.failure("Fan targets must be finite values between zero and one.")
                 }
-                try self.checkThermals(adaptive: self.adaptive)
+                try self.checkSafety(adaptive: self.adaptive)
                 let targets = [left, right].enumerated().map { index, normalized in
                     // Preserve physical minimums. 0 means minimum command, never stopped fans.
                     max(self.minimum[index], min(self.maximum[index], Int((Double(normalized) * Double(self.maximum[index])).rounded())))
+                }
+                // Targets can change between the app's decision and this write.
+                // This applies to calibration as well as Adaptive.
+                try self.checkTargets(self.hardware.fans())
+                guard zip(targets, self.baseline).allSatisfy(>=) else {
+                    throw self.failure("Automatic cooling demand exceeds the requested speed. Try again when the Mac is idle.")
                 }
                 if self.adaptive {
                     guard HelperConfiguration.now - self.manualStartedAt < 17,
@@ -250,6 +263,10 @@ final class FanController: @unchecked Sendable {
                 if needsRestore { logger.fault("Shutdown restoration failed; recovery marker retained.") }
                 completion(!needsRestore)
             }
+            if !needsRestore && owner == nil && restoreReply == nil && shutdownCompletion == nil {
+                timer?.cancel()
+                timer = nil
+            }
         }
         if initializationError != nil {
             if needsRestore {
@@ -264,7 +281,7 @@ final class FanController: @unchecked Sendable {
         }
         guard owner != nil else { return }
         do {
-            try checkThermals(adaptive: adaptive)
+            try checkSafety(adaptive: adaptive)
             let now = HelperConfiguration.now
             if prepareReply != nil {
                 guard now < prepareDeadline else { throw failure("Fan-control preparation timed out.") }
@@ -273,14 +290,10 @@ final class FanController: @unchecked Sendable {
                 } else if now >= prepareAfter {
                     // A rejected mode write is retried on the next tick, without blocking thermal checks.
                     do {
-                        if adaptive {
-                            let current = try hardware.fans()
-                            for index in 0..<2 {
-                                baseline[index] = max(baseline[index], current.actualRPMs[index], current.targetRPMs[index])
-                            }
-                            guard AdaptiveController.permits(baseline, baseline: baseline, maxRPM: maximum) else {
-                                throw failure("Cooling demand increased during preparation.")
-                            }
+                        let current = try hardware.fans().automaticFloor(minimum: minimum, maximum: maximum)
+                        baseline = zip(baseline, current).map(max)
+                        if adaptive && !AdaptiveController.permits(baseline, baseline: baseline, maxRPM: maximum) {
+                            throw failure("Cooling demand increased during preparation.")
                         }
                         for index in 0..<2 {
                             try hardware.smc.writeNumber(modeKeys[index], value: 1)
@@ -303,12 +316,25 @@ final class FanController: @unchecked Sendable {
                 if now - manualStartedAt > 10, fans.actualRPMs.contains(where: { $0 < 300 }) {
                     throw failure("A fan is not spinning while under manual control.")
                 }
-                if pendingReadback != nil { try checkReadback(modes: modes, fans: fans) }
+                if pendingReadback != nil {
+                    try checkReadback(modes: modes, fans: fans)
+                } else {
+                    try checkTargets(fans)
+                }
             }
         } catch { abort(error.localizedDescription) }
     }
 
-    private func checkThermals(adaptive: Bool) throws {
+    private func checkTargets(_ fans: FanReading) throws {
+        guard fans.matchesTargets(acknowledgedRPM) else {
+            throw failure("Fan targets changed outside MacFan. Returning control to macOS.")
+        }
+    }
+
+    private func checkSafety(adaptive: Bool) throws {
+        guard PowerSource.onAC else {
+            throw failure("AC power unavailable. Returning fan control to macOS.")
+        }
         let temperatures = try hardware.temperatures()
         if adaptive && !temperatures.hasGPUReading {
             throw MacFanError.adaptiveThermalHold(AdaptiveThermalHold.gpu.rawValue)
@@ -351,6 +377,7 @@ final class FanController: @unchecked Sendable {
                 throw failure("Fan \(index + 1) \(phase) failed. Requested \(requested) RPM, controller reported \(reported) RPM, mode \(modes[index]).")
             }
         }
+        acknowledgedRPM = pending.rpm
         if let reply = pending.commandReply {
             guard now < leaseUntil else { throw MacFanError.leaseExpired }
             let response = HelperResponse(success: true, leftActualRPM: fans.leftActualRPM,
@@ -379,6 +406,7 @@ final class FanController: @unchecked Sendable {
         prepareReply = nil
         let commandReply = pendingReadback?.commandReply
         pendingReadback = nil
+        acknowledgedRPM = []
         reply?(false, reason as NSString)
         commandReply?(nil, reason as NSString)
     }

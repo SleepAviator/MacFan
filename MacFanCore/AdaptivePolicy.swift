@@ -76,13 +76,46 @@ public struct PersonalPolicy: Codable, Sendable {
     /// Core ML already subtracted the fan envelope at the measured RPM.
     /// Count only broad excess over the low-speed calibration in fan-sensitive bands.
     public func roomBudget(for output: ModelOutput) -> Float {
-        guard output.ambientEstimate.count == 40,
-              output.ambientEstimate.allSatisfy({ $0.isFinite }) else { return 0 }
+        let full = roomBudget(ambient: output.ambientEstimate)
+        guard let recent = output.recentMaskingDB else { return full }
+        return recent.isFinite ? max(0, min(full, recent)) : 0
+    }
+
+    /// Reuse the model's two fan-power estimates over the newest 250 ms.
+    /// This catches the end of a sound still present in the one-second mean.
+    /// Input and model output shapes are checked by ModelArrayConversion.
+    public func checkRecentMasking(_ output: inout ModelOutput, input: ModelInput) throws {
+        let frames = MacFanConstants.frameCount / 4
+        let db = 10 / log(Float(10))
+        let stats = TensorPreparator.NormalizationStats.default
+        guard input.micFeatures.count == weights.count, output.fanContribution.count == 2,
+              output.fanContribution.allSatisfy({ $0.count == weights.count }) else {
+            throw MacFanError.invalidSensorData("Incomplete spectrum for recent masking.")
+        }
+        let ambient = try weights.indices.map { i -> Float in
+            let recent = input.micFeatures[i].suffix(frames)
+            guard recent.count == frames else {
+                throw MacFanError.invalidSensorData("Missing recent microphone frames.")
+            }
+            let observed = recent.reduce(0, +) / Float(frames) * stats.micStd[i] + stats.micMean[i]
+            // Same 1 dB fan margin as the shared model. Both contributions
+            // are in power dB, while microphone features use natural logs.
+            let fan = exp((output.fanContribution[0][i] + 1) / db)
+                    + exp((output.fanContribution[1][i] + 1) / db)
+            let room = exp(observed) - fan
+            guard room.isFinite else { throw MacFanError.invalidSensorData("Invalid recent microphone power.") }
+            return db * log(max(exp(spectra[0][i]), room))
+        }
+        output.recentMaskingDB = roomBudget(ambient: ambient)
+    }
+
+    private func roomBudget(ambient: [Float]) -> Float {
+        guard ambient.count == 40, ambient.allSatisfy({ $0.isFinite }) else { return 0 }
         let db = 10 / log(Float(10))
         var extra: Float = 0
         var broad: Float = 0
         for i in weights.indices {
-            let excess = listenerScale * max(0, output.ambientEstimate[i] - db * spectra[0][i])
+            let excess = listenerScale * max(0, ambient[i] - db * spectra[0][i])
             extra += weights[i] * min(15, excess)
             broad += weights[i] * min(6, excess)
         }
@@ -118,16 +151,14 @@ public struct PersonalPolicy: Codable, Sendable {
         return acoustic
     }
 
-    func speedLimits(budget: Float, context: CoolingContext) -> (coast: Float, command: Float) {
+    func speedLimits(budget: Float, guardedBudget: Float, context: CoolingContext)
+        -> (acoustic: Float, command: Float) {
         guard budget > 0 else { return (0, 0) }
-        // The mic can go quiet before the next reading. The rotors cannot
-        // slow down instantly, so limit their coast speed at quiet-room power.
-        let coast = acousticLimit(budget: 0, context: context)
+        let acoustic = acousticLimit(budget: min(budget, guardedBudget), context: context)
         // Ease in over the first dB past the reserve. A rounding error near
         // zero masking must never authorize a large jump on a flat fan curve.
-        let command = min(speeds[2], context.reference + min(1, budget) * maxAdditionalFraction,
-                          acousticLimit(budget: budget, context: context))
-        return (coast, command)
+        let command = min(speeds[2], context.reference + min(1, budget) * maxAdditionalFraction, acoustic)
+        return (acoustic, command)
     }
 }
 
@@ -140,8 +171,10 @@ public struct AdaptiveController {
     }
     public let policy: PersonalPolicy
     private static let confirmationSeconds = 4.0
+    // M1 Max handbacks took about a second to shed half the excess RPM.
+    private static let responseSteps = Int(ceil(1.0 / MacFanConstants.inferenceInterval))
     private static let minimumIncreaseRPM = 25
-    private var recentCaps: [(time: Double, cap: Float, acoustic: Float)] = []
+    private var recentMasking: [(time: Double, budget: Float)] = []
     private var started: Double?
     private var nextCheck = 0.0
     private var confirmAfter = 0.0
@@ -152,9 +185,11 @@ public struct AdaptiveController {
     private static let minimumReserve: Float = 75
     private var reserve = [minimumReserve, minimumReserve]
     private var lastAcknowledged: [Int]?
+    private var readbackOvershoot = [0, 0]
     public private(set) var rpmReserve: [Int]?
     public private(set) var measuredSpeedChangeDB: Float?
     public private(set) var guardedChangeDB: Float?
+    public private(set) var guardedMaskingDB: Float?
     public private(set) var decisionReference: Float?
     public private(set) var baselineRPM: [Int] = []
     public private(set) var effectiveLimit: Float?
@@ -173,19 +208,49 @@ public struct AdaptiveController {
 
     public init(policy: PersonalPolicy) { self.policy = policy }
 
+    /// Allow for a repeat of recent drops while the rotors slow down.
+    /// Even a steady reading can fade before the next sample. Holding back
+    /// one fifth of the confirmed dB covered the first drops in handback replay.
+    private func maskingForControl() -> (confirmed: Float, guarded: Float) {
+        var confirmed = Float.infinity, fall: Float = 0
+        for (i, sample) in recentMasking.enumerated() {
+            confirmed = min(confirmed, sample.budget)
+            for older in recentMasking[..<i].suffix(Self.responseSteps) {
+                fall = max(fall, older.budget - sample.budget)
+            }
+        }
+        let margin = max(confirmed / 5, Float(Self.responseSteps) * fall)
+        return (confirmed, max(0, confirmed - margin))
+    }
+
     /// The first proposal starts the helper at the automatic baseline. Count
     /// only actual commands towards the ramp when the next prediction arrives.
     public mutating func didPrepareBaseline() {
         awaitingBaseline = started != nil
     }
 
-    /// Only the live loop receives an acknowledgment after helper readback.
-    /// Observe proposals and baseline preparation are never feedback samples.
-    public mutating func didAcknowledgeCommand() {
-        lastAcknowledged = commandRPM
+    /// The helper samples both rotors between policy ticks. Check that sample
+    /// immediately and retain any peak that might disappear before the next poll.
+    public mutating func didAcknowledgeCommand(actualRPM: [Int], output: ModelOutput) throws {
+        let target = commandRPM
+        guard target.count == 2, actualRPM.count == 2,
+              actualRPM.indices.allSatisfy({ (0...policy.maxRPM[$0]+150).contains(actualRPM[$0]) }) else {
+            throw MacFanError.sensorInterrupted("Invalid fan speed readback.")
+        }
+        let change = changeDB(actualRPM, budget: policy.roomBudget(for: output))
+        guard change.isFinite, change <= policy.changeBudgetDB else {
+            throw MacFanError.sensorInterrupted("Helper measured a fan speed above the sound limit.")
+        }
+        // A rotor may still be coasting at the previous target on a downstep.
+        let prior = lastAcknowledged ?? target
+        for i in target.indices {
+            readbackOvershoot[i] = actualRPM[i] - max(prior[i], target[i])
+        }
+        lastAcknowledged = target
     }
 
-    private var commandRPM: [Int] {
+    /// Guarded integer targets, meaningful only for a current boost decision.
+    public var commandRPM: [Int] {
         zip(command, policy.maxRPM).map { Int((Double($0) * Double($1)).rounded()) }
     }
 
@@ -224,6 +289,7 @@ public struct AdaptiveController {
 
     public mutating func evaluate(_ output: ModelOutput, snapshot: SensorSnapshot,
                                   now: Double, thermalPressure: Bool) -> Action {
+        let firstPrediction = lastTime == nil
         let elapsed = now - (lastTime ?? now)
         lastTime = now
         effectiveLimit = nil
@@ -231,6 +297,7 @@ public struct AdaptiveController {
         estimatedChangeDB = nil
         measuredSpeedChangeDB = nil
         guardedChangeDB = nil
+        guardedMaskingDB = nil
         rpmReserve = nil
         decisionReference = nil
         if started == nil { baselineRPM = [] }
@@ -243,13 +310,15 @@ public struct AdaptiveController {
               output.thermalForecast.allSatisfy({ (0...125).contains($0) }) else {
             return release(now, "Temperature history is incomplete or invalid.")
         }
-        // Heat may accumulate while macOS has priority. Only valid internal
-        // forecasts feed the average, and it never overrides a safety hold.
+        // The first two-minute forecast already incorporates the past minute
+        // at 1 Hz if the buffer is full. Approximate that window once, without
+        // carrying over a fan baseline or any microphone evidence.
+        let hold = safetyHold(snapshot, thermalPressure: thermalPressure)
+        let warmStart = firstPrediction && hold == nil && output.historySamples == MacFanConstants.historyLength
+        let heatSeconds = warmStart ? Float(output.historySamples) : Float(elapsed)
         let load = min(1, max(0, (output.thermalForecast[1] - policy.startC) / 20))
-        context.heat += (load - context.heat) * (1 - exp(-Float(elapsed) / 120))
-        if let reason = safetyHold(snapshot, thermalPressure: thermalPressure) {
-            return release(now, reason)
-        }
+        context.heat += (load - context.heat) * (1 - exp(-heatSeconds / 120))
+        if let hold { return release(now, hold) }
         guard output.fanTargets.count == 2, output.uncertainty.count == 2,
               output.fanTargets.allSatisfy({ (0...1).contains($0) }),
               output.uncertainty.allSatisfy({ (0..<0.20).contains($0) }),
@@ -259,23 +328,28 @@ public struct AdaptiveController {
         if let started, now - started >= 15 {
             return release(now, "Refreshing automatic fan demand", refresh: true)
         }
-        guard now >= confirmAfter else { return .automatic("Checking automatic fan demand") }
         let fans = snapshot.fans
         // A rising target can race the decision to take control. Yield instead
         // of chasing it or overwriting a higher request from the firmware.
+        // The readback tolerance applies only to a target we actually sent.
+        let tolerance = lastAcknowledged == nil ? 0 : 5
         if started != nil, (0..<2).contains(where: { i in
-            fans.targetRPMs[i] > Int((command[i] * Float(policy.maxRPM[i])).rounded()) + 5
+            fans.targetRPMs[i] > Int((command[i] * Float(policy.maxRPM[i])).rounded()) + tolerance
         }) {
             return release(now, "Higher fan demand detected. Returning to macOS.")
         }
         if started == nil {
-            baselineRPM = (0..<2).map { max(fans.actualRPMs[$0], fans.targetRPMs[$0], 1200) }
             // Credit only fan noise already present and still requested by
             // macOS. A coast-down or a higher target alone earns no credit.
             let floor = (0..<2).map { i in
                 Float(min(fans.actualRPMs[i], fans.targetRPMs[i])) / Float(policy.maxRPM[i])
             }.min()!
             context.reference = min(policy.speeds[2], floor)
+            // Core ML sees this reference on its next pass. Refresh it while
+            // macOS is in charge, without accumulating any masking evidence
+            // until confirmation is allowed to start.
+            guard now >= confirmAfter else { return .automatic("Checking automatic fan demand") }
+            baselineRPM = (0..<2).map { max(fans.actualRPMs[$0], fans.targetRPMs[$0], 1200) }
         } else if awaitingBaseline {
             // The helper may have sampled slightly higher automatic RPM while
             // preparing. Respect the higher floor. A target above the planned
@@ -289,7 +363,7 @@ public struct AdaptiveController {
         let budget = policy.roomBudget(for: output)
         if let previous = lastAcknowledged {
             decisionReference = context.reference
-            guard previous.indices.allSatisfy({ abs(previous[$0] - fans.targetRPMs[$0]) <= 5 }) else {
+            guard fans.matchesTargets(previous) else {
                 return release(now, "Fan target changed. Returning to macOS.")
             }
             // Include the last readback even if masking or the proposal vanished.
@@ -299,7 +373,8 @@ public struct AdaptiveController {
                 return release(now, "Fan speed exceeded the sound limit. Returning to macOS.")
             }
             for i in previous.indices {
-                let overshoot = fans.actualRPMs[i] - previous[i]
+                let overshoot = max(readbackOvershoot[i], fans.actualRPMs[i] - previous[i])
+                readbackOvershoot[i] = 0
                 // Respond in one sample, then reclaim only 2 RPM per second.
                 reserve[i] = max(Self.minimumReserve, Float(overshoot + 10),
                                  reserve[i] - 2 * Float(elapsed))
@@ -308,26 +383,39 @@ public struct AdaptiveController {
         guard budget > 0 else {
             return release(now, "The built-in mic hears too little background sound to mask an increase.")
         }
-        guard let proposal = output.fanTargets.min(), proposal > 0 else {
-            return release(now, "No extra cooling requested by the model.")
-        }
         guard output.historySamples == MacFanConstants.historyLength else {
             return release(now, "Collecting a full minute of fan and temperature readings.")
         }
-        decisionReference = context.reference
-        let speedLimits = policy.speedLimits(budget: budget, context: context)
-        incrementalLimit = speedLimits.command
-        let cap = min(speedLimits.command, proposal)
-        // A dip applies immediately. Keep the sample spanning the left edge
-        // until a full four seconds of stronger readings have replaced it.
-        // During control all limits use the same frozen automatic reference.
-        recentCaps.append((now, cap, speedLimits.coast))
-        while recentCaps.count > 1 && now - recentCaps[1].time >= Self.confirmationSeconds {
-            recentCaps.removeFirst()
+        if started == nil && baselineRPM.indices.contains(where: { i in
+            baselineRPM[i] + Self.minimumIncreaseRPM > Int(Float(policy.maxRPM[i]) * policy.speeds[2])
+        }) {
+            return release(now, "Automatic cooling is already near or above the 75% limit.")
         }
-        let permitted = recentCaps.map(\.cap).min()!
+        // Confirm the room independently of heat. A cold, otherwise valid
+        // prediction can establish masking, but can never start or renew a boost.
+        let proposal = output.fanTargets.min()!
+        let warmingUp = started == nil && output.fanTargets.allSatisfy { $0 == 0 }
+            && output.thermalForecast.allSatisfy { $0 < policy.startC }
+        guard proposal > 0 || warmingUp else {
+            return release(now, "No extra cooling requested by the model.")
+        }
+        recentMasking.append((now, budget))
+        while recentMasking.count > 1 && now - recentMasking[1].time >= Self.confirmationSeconds {
+            recentMasking.removeFirst()
+        }
+        guard proposal > 0 else { return .automatic("Waiting for heat to justify extra cooling.") }
+
+        // Keep the weakest room reading across the full confirmation window.
+        // Absolute RPM limits from an earlier automatic speed go stale as macOS
+        // ramps up. Recompute both bounds against the current conservative
+        // reference, which stays frozen from preparation through handback.
+        decisionReference = context.reference
+        let (confirmed, guardedBudget) = maskingForControl()
+        guardedMaskingDB = guardedBudget
+        let speedLimits = policy.speedLimits(budget: confirmed, guardedBudget: guardedBudget, context: context)
+        incrementalLimit = speedLimits.command
+        let permitted = min(speedLimits.command, proposal)
         effectiveLimit = permitted
-        let acousticCap = recentCaps.map(\.acoustic).min()!
         let allowance = reserve.map { Int(ceil($0)) }
         rpmReserve = allowance
         // Preserve full airflow when the acoustic limit is above the speed
@@ -335,34 +423,34 @@ public struct AdaptiveController {
         let limits = policy.maxRPM.indices.map { i in
             let maximum = Double(policy.maxRPM[i])
             return min(Int(Double(permitted) * maximum),
-                       Int(Double(acousticCap) * maximum) - allowance[i])
+                       Int(Double(speedLimits.acoustic) * maximum) - allowance[i])
         }
         guard limits.indices.allSatisfy({ limits[$0] >= baselineRPM[$0] + Self.minimumIncreaseRPM }) else {
             if started != nil { return release(now, "Cooling headroom fell. Returning to macOS.") }
-            guard baselineRPM.indices.allSatisfy({ i in
-                baselineRPM[i] + Self.minimumIncreaseRPM <= Int(Float(policy.maxRPM[i]) * policy.speeds[2])
-            }) else {
-                return release(now, "Automatic cooling is already near or above the 75% limit.")
-            }
-            // The mic and model are still valid. Keep even the tightest cap
-            // in the window while macOS owns the fans. Recheck both current
-            // baselines before starting and again after helper preparation.
+            // Keep valid masking through small automatic RPM fluctuations.
             return .automatic("Waiting for room to add at least \(Self.minimumIncreaseRPM) RPM to each fan.")
         }
         if started == nil {
-            guard now - recentCaps[0].time >= Self.confirmationSeconds, now >= nextCheck else {
+            guard now - recentMasking[0].time >= Self.confirmationSeconds, now >= nextCheck else {
                 return .automatic("Checking for sustained room sound")
             }
             started = now
         }
+        // Limit acceleration only. Lower either target on the same decision
+        // when the room fades, without waiting for the upward ramp.
         let step = 0.04 * min(0.5, Float(elapsed))
         command = command.indices.map { i in
             min(Float(limits[i]) / Float(policy.maxRPM[i]), command[i] + step)
         }
         // Check the RPM that will actually be written, including integer rounding.
         let rpm = commandRPM
+        // Until the first acknowledgement the system can still raise its
+        // demand. In Observe every target continues to come from macOS.
+        if lastAcknowledged == nil && zip(rpm, fans.targetRPMs).contains(where: { $0 <= $1 }) {
+            return release(now, "Automatic demand reached the proposed speed.")
+        }
         let change = changeDB(rpm, budget: budget)
-        let guarded = changeDB(zip(rpm, allowance).map(+), budget: 0)
+        let guarded = changeDB(zip(rpm, allowance).map(+), budget: guardedBudget)
         guard change.isFinite, change <= policy.changeBudgetDB,
               guarded.isFinite, guarded <= policy.changeBudgetDB,
               zip(rpm, baselineRPM).allSatisfy({ $0 > $1 }) else {
@@ -385,7 +473,7 @@ public struct AdaptiveController {
         awaitingBaseline = false
         lastAcknowledged = nil
         reserve = [Self.minimumReserve, Self.minimumReserve]
-        recentCaps.removeAll(keepingCapacity: true)
+        recentMasking.removeAll(keepingCapacity: true)
         return .automatic(reason)
     }
 }

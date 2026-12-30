@@ -11,9 +11,17 @@ public protocol HelperClientProtocol {
 }
 
 extension HelperStatus {
+    func validateHardware() throws {
+        guard protocolVersion == HelperConfiguration.protocolVersion,
+              model == MacHardware.supportedModel, minimumRPM == [1200, 1200],
+              maximumRPM == [5779, 6241] else {
+            throw MacFanError.invalidSensorData("The helper or the fan limits do not match the supported M1 Max.")
+        }
+    }
+
     func validateAutomatic(for policy: PersonalPolicy) throws {
-        guard model == policy.model, maximumRPM == policy.maxRPM,
-              minimumRPM == [1200, 1200], !manualControlActive else {
+        try validateHardware()
+        guard model == policy.model, maximumRPM == policy.maxRPM, !manualControlActive else {
             throw MacFanError.invalidSensorData("Check the fan limits and automatic mode on this Mac.")
         }
     }

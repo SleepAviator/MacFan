@@ -63,7 +63,9 @@ public final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBu
     }
 
     public func start(deviceID: String, recordingURL: URL? = nil) async throws {
+        try Task.checkCancellation()
         guard await MicrophoneDevice.requestPermission() else { throw MacFanError.microphonePermissionDenied }
+        try Task.checkCancellation()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             controlQueue.async { [self] in
                 do {
@@ -134,10 +136,13 @@ public final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBu
                 self.observers.removeAll()
                 self.sampleQueue.async {
                     do {
+                        let recording = self.file != nil
                         self.file = nil
                         try self.timingFile?.close()
                         self.timingFile = nil
-                        _ = try self.measurement()
+                        // A late error invalidates a recording. Monitoring reports
+                        // failures via liveWindow and must be free to start over.
+                        if recording { _ = try self.measurement() }
                         continuation.resume()
                     } catch { continuation.resume(throwing: error) }
                 }
@@ -157,7 +162,7 @@ public final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBu
     func liveWindow() throws -> (AudioMeasurement, [[Float]])? {
         lock.lock()
         defer { lock.unlock() }
-        if let failure { throw failure }
+        if let failure { throw MacFanError.audioEngineFailed(failure) }
         guard let latest, let latestFeatures else { return nil }
         return (latest, latestFeatures)
     }
@@ -215,10 +220,15 @@ public final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBu
             // publication. Repeated copies on tiny callbacks add needless heat.
             guard let matrix = extractor.processSamples(samples, publish: received - lastPublish >= 0.25) else { return }
             lastPublish = received
-            let power = recentSamples.reduce(Float(0)) { $0 + $1 * $1 } / Float(recentSamples.count)
+            var sumSquares: Float = 0, peak: Float = 0
+            for value in recentSamples {
+                sumSquares += value * value
+                peak = max(peak, abs(value))
+            }
+            let power = sumSquares / Float(recentSamples.count)
             let value = AudioMeasurement(hostEndTime: hostEnd, receivedHostTime: received,
                 sourceEndTime: CMTimeGetSeconds(sourceStart) + duration, endFrame: totalFrames,
-                rmsDBFS: 10 * log10(max(power, 1e-12)), peak: recentSamples.map(abs).max() ?? 0,
+                rmsDBFS: 10 * log10(max(power, 1e-12)), peak: peak,
                 mel: matrix.map { $0.reduce(0, +) / Float($0.count) })
             lock.lock()
             latest = value
@@ -278,6 +288,9 @@ public final class AudioSessionManager {
     public init(featureExtractor: AudioFeatureExtractor) { self.featureExtractor = featureExtractor }
 
     public func start(onFeatures: @escaping @MainActor ([[Float]]) -> Void) async throws {
+        guard capture == nil else {
+            throw MacFanError.sensorInterrupted("Microphone capture is already active.")
+        }
         guard let builtIn = MicrophoneDevice.available().first(where: \.isBuiltIn) else {
             throw MacFanError.calibrationFailed("Built-in Mac microphone is unavailable.")
         }
@@ -285,25 +298,31 @@ public final class AudioSessionManager {
         let capture = MicrophoneCapture(extractor: featureExtractor)
         self.capture = capture
         startedAt = nil
-        capture.onFeatures = { matrix in Task { @MainActor in onFeatures(matrix) } }
+        capture.onFeatures = { [weak self, weak capture] matrix in
+            Task { @MainActor in
+                guard let capture, self?.capture === capture else { return }
+                onFeatures(matrix)
+            }
+        }
         do {
             try await capture.start(deviceID: builtIn.id)
             // Time spent in the system permission prompt is not a capture outage.
             startedAt = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))
         } catch {
             let startError = error
+            self.capture = nil
             do { try await capture.stop() }
             catch { throw MacFanError.calibrationFailed("Audio start: \(startError.localizedDescription). Cleanup: \(error.localizedDescription)") }
-            self.capture = nil
             throw startError
         }
     }
 
     public func stop() async throws {
-        try await capture?.stop()
+        let stopping = capture
         capture = nil
         startedAt = nil
-        featureExtractor.reset()
+        defer { featureExtractor.reset() }
+        try await stopping?.stop()
     }
 
     @discardableResult
@@ -329,7 +348,7 @@ public final class AudioSessionManager {
     public func checkHealth() throws {
         guard let capture else { return }
         let now = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))
-        if let value = try capture.measurement() {
+        if let (value, _) = try capture.liveWindow() {
             guard now - value.receivedHostTime < 2 else { throw MacFanError.sensorInterrupted("Waiting for the built-in microphone to deliver audio.") }
         } else if let startedAt, now - startedAt > 15 {
             throw MacFanError.sensorInterrupted("Waiting for a full microphone window.")

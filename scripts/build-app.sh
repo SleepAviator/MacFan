@@ -60,6 +60,12 @@ cp "$product_dir/MacFanApp" "$staging_app/Contents/MacOS/MacFanApp"
 cp -X "$build_snapshot/MacFanApp/Info.plist" "$staging_app/Contents/Info.plist"
 cp "$product_dir/MacFanHelper" "$staging_app/Contents/Library/LaunchServices/MacFanHelper"
 cp -X "$project_root/scripts/install-helper.sh" "$staging_app/Contents/Resources/install-helper.sh"
+rotor="$build_snapshot/MacFanApp/Resources/MacFanRotor.svg"
+cp -X "$rotor" "$staging_app/Contents/Resources/MacFanRotor.svg"
+swift -module-cache-path "$build_snapshot/.build/icon-cache" "$project_root/scripts/make-icon.swift" "$rotor" "$build_snapshot/MacFan.iconset"
+icon=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$staging_app/Contents/Info.plist")
+[[ "$icon" = MacFan.icns ]] || { echo "Unexpected MacFan icon filename." >&2; exit 1; }
+/usr/bin/iconutil -c icns "$build_snapshot/MacFan.iconset" -o "$staging_app/Contents/Resources/$icon"
 /usr/bin/ditto --norsrc --noextattr "$product_dir/MacFan_MacFanApp.bundle" "$staging_app/Contents/Resources/MacFan_MacFanApp.bundle"
 resources="$staging_app/Contents/Resources/MacFan_MacFanApp.bundle"
 [[ -s "$resources/FanPolicy.mlpackage/Manifest.json" && ! -e "$resources/FanPolicy.json" ]] || {

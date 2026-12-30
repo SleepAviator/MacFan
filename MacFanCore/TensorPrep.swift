@@ -124,7 +124,7 @@ public final class TensorPreparator: Sendable {
         for (t, sample) in history.enumerated() {
             var values = sample.allTemps
             if !sample.hasGPUReading {
-                guard abs(sample.gpuTemp - 9.2) <= 0.001 else {
+                guard TemperatureReading.isGPUPlaceholder(sample.gpuTemp) else {
                     throw MacFanError.invalidSensorData("Invalid GPU temperature.")
                 }
                 // The personal graph reduces temperatures to a mean. Giving the

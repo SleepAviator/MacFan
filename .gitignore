@@ -53,6 +53,8 @@ AdaptiveProfile.json
 project.xcworkspace/
 
 # Local calibration, telemetry, recordings and reports
+/docs/validation.md
+*.dmg
 Calibration/
 Decisions/
 *.caf

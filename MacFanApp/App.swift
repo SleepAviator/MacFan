@@ -1,4 +1,5 @@
 import SwiftUI
+import IOKit.ps
 import os.log
 import MacFanCore
 
@@ -19,12 +20,34 @@ struct MacFanApp: App {
     }
 }
 
+// The panel uses the Dock artwork in color. The status item gets a separate
+// template so macOS can tint it for light and dark menu bars.
+@MainActor
+enum MacFanMark {
+    static let rotor: NSImage? = {
+        guard let url = Bundle.main.url(forResource: "MacFanRotor", withExtension: "svg"),
+              let image = NSImage(contentsOf: url), image.isValid else { return nil }
+        return image
+    }()
+
+    static var statusImage: NSImage? {
+        guard let image = rotor?.copy() as? NSImage else {
+            return NSImage(systemSymbolName: "fan.fill", accessibilityDescription: "MacFan")
+        }
+        image.size = NSSize(width: 18, height: 18)
+        image.isTemplate = true
+        image.accessibilityDescription = "MacFan"
+        return image
+    }
+}
+
 // MARK: - App Delegate
 
 @MainActor
 class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
+    private var powerSource: CFRunLoopSource?
     let appState = AppState()
     private let logger = Logger(subsystem: "com.macfan", category: "AppDelegate")
 
@@ -37,8 +60,33 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Setup menu bar
         setupMenuBar(with: state)
 
-        // Explain microphone use before starting services on the first launch.
-        state.startIfReady()
+        guard state.isSupportedMac else { return }
+        // Subscribe before the first read so an unplug at launch cannot be lost.
+        guard let source = IOPSCreateLimitedPowerNotification({ context in
+            guard let context else { return }
+            MainActor.assumeIsolated {
+                Unmanaged<AppDelegate>.fromOpaque(context).takeUnretainedValue().refreshPower()
+            }
+        }, Unmanaged.passUnretained(self).toOpaque())?.takeRetainedValue() else {
+            state.powerChanged(onAC: false)
+            state.powerIdleError = "Power monitoring is unavailable. Reopen MacFan to retry."
+            return
+        }
+        powerSource = source
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake(_:)),
+            name: NSWorkspace.didWakeNotification, object: nil)
+        refreshPower()
+    }
+
+    @objc private func didWake(_ notification: Notification) { refreshPower() }
+
+    private func refreshPower() {
+        appState.powerChanged(onAC: PowerSource.onAC)
+    }
+
+    deinit {
+        if let powerSource { CFRunLoopSourceInvalidate(powerSource) }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -53,7 +101,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 
         if let button = statusItem?.button {
-            button.image = NSImage(systemSymbolName: "fan.fill", accessibilityDescription: "MacFan")
+            button.image = MacFanMark.statusImage
             button.action = #selector(togglePopover(_:))
             button.target = self
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -91,18 +139,23 @@ import Observation
 @Observable
 public final class AppState {
     private let preferences: UserDefaults
+    let hardwareModel: String
+    var isSupportedMac: Bool { hardwareModel == MacHardware.supportedModel }
     private var hasStartedInitialization = false
     var showSetupGuide: Bool
     var setupGuideStep = 0
 
-    public init(preferences: UserDefaults = .standard) {
+    public init(preferences: UserDefaults = .standard, hardwareModel: String = MacHardware().model) {
         self.preferences = preferences
-        showSetupGuide = !preferences.bool(forKey: "onboarding.completed")
+        self.hardwareModel = hardwareModel
+        let supported = hardwareModel == MacHardware.supportedModel
+        showSetupGuide = supported && !preferences.bool(forKey: "onboarding.completed")
             && !preferences.bool(forKey: "onboarding.neverShowAgain")
+        isInitializing = supported
     }
 
     func openSetupGuide() {
-        guard !isCalibrating else { return }
+        guard isSupportedMac, !isPowerIdle, !isCalibrating else { return }
         setupGuideStep = 0
         showSetupGuide = true
     }
@@ -120,14 +173,84 @@ public final class AppState {
     }
 
     func startIfReady() {
-        guard !showSetupGuide, !hasStartedInitialization else { return }
+        guard isSupportedMac, !isPowerIdle, !shuttingDown, !showSetupGuide, !hasStartedInitialization else { return }
         hasStartedInitialization = true
-        Task { await initialize() }
+        isInitializing = true
+        initializationTask = Task { await initialize() }
+    }
+
+    // Keep only the power notification alive while unplugged. A quick reconnect
+    // must wait for the previous session's microphone and fan lease to close.
+    private(set) var isPowerIdle = false
+    private(set) var powerTask: Task<Void, Never>?
+    var powerIdleError: String?
+    private var onAC = true
+    private var shuttingDown = false
+    private var initializationTask: Task<Void, Never>?
+    private var helperTask: Task<Void, Never>?
+    private var resumeMode: OperationMode = .observe
+
+    func powerChanged(onAC: Bool) {
+        guard isSupportedMac, !shuttingDown else { return }
+        self.onAC = onAC
+        if onAC {
+            guard powerTask == nil else { return }
+            if isPowerIdle {
+                isPowerIdle = false
+                currentMode = resumeMode == .system ? .system : .observe
+            }
+            startIfReady()
+            return
+        }
+        guard !isPowerIdle else { return }
+        isPowerIdle = true
+        powerIdleError = nil
+        // An interrupted mode change must never silently re-enable control.
+        if isChangingMode {
+            resumeMode = .system
+        } else if currentMode != .observe {
+            resumeMode = currentMode == .calibrate ? .observe : currentMode
+        }
+        currentMode = .system
+        isInitializing = false
+        guard hasStartedInitialization || sensorManager != nil || inferenceLoop != nil else { return }
+        cancelWork()
+        powerTask = Task {
+            await stopServices()
+            // A fresh sensor history and helper validation are required on AC.
+            sensorManager = nil
+            modelManager = nil
+            inferenceLoop = nil
+            calibrationManager = nil
+            helperClient = nil
+            helperConnected = false
+            helperReportsManualControl = false
+            systemControlRestored = false
+            helperStatusText = "Checking helper…"
+            currentSnapshot = nil
+            currentOutput = nil
+            latestDecision = nil
+            lastInferenceTime = nil
+            microphoneReady = false
+            microphoneError = nil
+            isBufferReady = false
+            sensorStatus = nil
+            sharedModelReady = false
+            personalPolicy = nil
+            inferenceStopped = false
+            waitingForSensors = false
+            hasStartedInitialization = false
+            powerTask = nil
+            if self.onAC { powerChanged(onAC: true) }
+        }
     }
 
     // Mode
-    var currentMode: OperationMode = .observe
-    var isChangingMode = false
+    var currentMode: OperationMode = .observe {
+        didSet { sensorManager?.gpuMonitoringEnabled = currentMode != .system }
+    }
+    private(set) var modeTask: Task<Void, Never>?
+    var isChangingMode: Bool { modeTask != nil }
     var systemControlRestored = false
 
     // Sensor data
@@ -154,8 +277,9 @@ public final class AppState {
     var calibrationSessionURL: URL?
     var personalPolicy: PersonalPolicy?
     var sharedModelReady = false
+    var plannedDevices = "Checking…"
     var modelAvailable: Bool { sharedModelReady && personalPolicy != nil }
-    var canUseAdaptive: Bool { modelAvailable && (personalPolicy?.listenerScale ?? 0) > 0 }
+    var canUseAdaptive: Bool { isSupportedMac && modelAvailable && (personalPolicy?.listenerScale ?? 0) > 0 }
     var policyStatus = "Loading shared M1 Max model…"
     var inferenceStopped = false
     var waitingForSensors = false
@@ -177,8 +301,40 @@ public final class AppState {
 
     // Helper connection
     var helperConnected: Bool = false
+    var helperReportsManualControl = false
     var helperBusy = false
+    var helperNeedsUpdate = false
+    var helperInstallTitle: String {
+        if helperConnected { return "Reinstall Helper…" }
+        return helperNeedsUpdate ? "Update Helper…" : "Install Helper…"
+    }
     var helperStatusText = "Checking helper…"
+    var helperReady: Bool { helperConnected && !helperReportsManualControl && !helperBusy }
+    var canCalibrate: Bool {
+        isSupportedMac && !isPowerIdle && sharedModelReady && helperReady && !isInitializing &&
+            !isChangingMode && !isCalibrating && microphoneReady && microphoneError == nil && sensorStatus == nil
+    }
+
+    /// One reason shared by the picker, the setup prompts and programmatic requests.
+    /// Five samples enable predictions. The controller still requires all 60 to boost.
+    var adaptiveBlocker: String? {
+        guard isSupportedMac else { return "This Mac is unsupported." }
+        if isPowerIdle { return "Connect AC power to use Adaptive." }
+        if isInitializing { return "Finishing setup…" }
+        if let microphoneError { return microphoneError }
+        if !sharedModelReady { return "The shared model could not be loaded." }
+        if !canUseAdaptive { return "Measure this Mac’s fans in Calibrate first." }
+        if helperBusy { return "Checking the fan helper…" }
+        if !helperConnected && helperNeedsUpdate { return "Choose Update Helper in Observe to authorize this build." }
+        if !helperConnected { return "Install or reconnect the fan helper in Observe." }
+        if helperReportsManualControl { return "Return both fans to automatic, then click Reconnect." }
+        if let sensorStatus { return sensorStatus }
+        if inferenceStopped { return "Restart Observe to get a fresh prediction." }
+        if !microphoneReady || !isBufferReady || currentOutput == nil || waitingForSensors {
+            return "Wait for a fresh prediction in Observe."
+        }
+        return nil
+    }
 
     // Components (initialized lazily)
     var sensorManager: SensorManager?
@@ -191,8 +347,9 @@ public final class AppState {
 
     // MARK: - Initialization
 
-    func initialize() async {
-        defer { isInitializing = false }
+    private func initialize() async {
+        defer { isInitializing = false; initializationTask = nil }
+        guard !Task.isCancelled else { return }
         let extractor = AudioFeatureExtractor()
         let preparator = TensorPreparator(maxRPM: [5779, 6241])
         let sensors = SensorManager(audioSessionManager: AudioSessionManager(featureExtractor: extractor),
@@ -200,39 +357,80 @@ public final class AppState {
         let model = ModelManager()
         let helper = HelperClient()
         sensorManager = sensors
+        sensors.gpuMonitoringEnabled = currentMode != .system
         modelManager = model
         helperClient = helper
         calibrationManager = CalibrationManager(sensorManager: sensors, helper: helper)
         setupCallbacks()
-        refreshMicrophones()
-        reconnectHelper()
         do { try sensors.startTelemetry() }
         catch {
             sensorStatus = error.localizedDescription
+            policyStatus = "Could not start the temperature and fan sensors. Reopen MacFan to retry."
             setError(error)
+            return
         }
+        refreshMicrophones()
+        reconnectHelper()
         do {
-            try await model.loadModelFromBundle()
+            let compiled = try await model.loadModelFromBundle()
+            guard !Task.isCancelled else { return }
             sharedModelReady = true
+            if #available(macOS 14.4, *) {
+                // Diagnostics must not delay setup or disable a usable model.
+                Task {
+                    guard !isPowerIdle, modelManager === model else { return }
+                    do { plannedDevices = try await ModelManager.plannedDevices(for: compiled) }
+                    catch {
+                        plannedDevices = "Unavailable"
+                        logger.notice("Could not inspect the Core ML plan: \(error.localizedDescription)")
+                    }
+                }
+            } else {
+                plannedDevices = "Requires macOS 14.4"
+            }
             if let policy = try ListenerProfileStore.current.load() {
                 activate(policy, model: model, sensors: sensors, helper: helper)
             } else {
-                policyStatus = "Open Calibrate to measure the fans with the built-in mic. macOS controls both fans until then."
+                policyStatus = "Measure the sound of your fans once with the built-in mic to enable Adaptive."
             }
         } catch {
+            guard !Task.isCancelled else { return }
             policyStatus = sharedModelReady
                 ? "Your saved profile could not be used. Run Calibrate again. \(error.localizedDescription)"
                 : error.localizedDescription
             calibrationMessage = policyStatus
             logger.error("Inference unavailable; calibration remains available: \(error.localizedDescription)")
         }
-        do {
-            try await sensors.startMicrophone()
-        } catch {
-            microphoneError = error.localizedDescription
-            if modelAvailable { policyStatus = "Check microphone access in System Settings and reopen MacFan." }
+        guard !Task.isCancelled, currentMode != .system else { return }
+        do { try await startMonitoring(sensors) }
+        catch {
+            guard !Task.isCancelled else { return }
+            inferenceStopped = true
             setError(error)
         }
+    }
+
+    private func startMonitoring(_ sensors: SensorManager) async throws {
+        microphoneReady = false
+        microphoneError = nil
+        if modelAvailable { policyStatus = "Waiting for a fresh built-in microphone reading." }
+        do { try await sensors.startMicrophone() }
+        catch {
+            if modelAvailable { policyStatus = "Observe is paused until the built-in microphone is available." }
+            if case MacFanError.microphonePermissionDenied = error {
+                microphoneError = "Enable MacFan in System Settings → Privacy & Security → Microphone, then retry."
+            } else {
+                microphoneError = error.localizedDescription
+            }
+            throw error
+        }
+    }
+
+    private func noteCaptureFailure(_ error: Error) {
+        guard case MacFanError.audioEngineFailed(let cause) = error, currentMode != .system else { return }
+        microphoneReady = false
+        microphoneError = cause.localizedDescription
+        inferenceStopped = true
     }
 
     /// Only run at startup or after the previous loop has stopped and released
@@ -251,32 +449,69 @@ public final class AppState {
         policyStatus = microphoneReady ? "Waiting for fresh predictions" : "Waiting for microphone access."
     }
 
-    func shutdown() async {
+    private func cancelWork() {
+        initializationTask?.cancel()
+        helperTask?.cancel()
+        modeTask?.cancel()
         calibrationTask?.cancel()
+        inferenceLoop?.cancel()
+        sensorManager?.suspend()
+    }
+
+    func shutdown() async {
+        shuttingDown = true
+        if isPowerIdle {
+            await powerTask?.value
+            return
+        }
+        cancelWork()
+        await stopServices()
+    }
+
+    private func stopServices() async {
+        await initializationTask?.value
+        await modeTask?.value
         await calibrationTask?.value
+        var failures: [String] = []
         do { try await inferenceLoop?.stopAndWait() }
-        catch { logger.error("Boost restoration: \(error.localizedDescription)") }
+        catch {
+            failures.append("Fan handback was not confirmed. \(error.localizedDescription)")
+            logger.error("Boost restoration: \(error.localizedDescription)")
+        }
         do { try await sensorManager?.stop() }
-        catch { logger.error("Audio shutdown: \(error.localizedDescription)") }
+        catch {
+            failures.append("Audio shutdown: \(error.localizedDescription)")
+            logger.error("Audio shutdown: \(error.localizedDescription)")
+        }
+        await helperTask?.value
         if helperConnected {
             do {
                 if let helperClient, !(try await helperClient.restoreSystemControl()) {
                     throw MacFanError.helperCommandFailed("Fan restoration was not acknowledged.")
                 }
-            } catch { logger.error("Fan restoration: \(error.localizedDescription)") }
+            } catch {
+                failures.append("Fan handback was not confirmed. \(error.localizedDescription)")
+                logger.error("Fan restoration: \(error.localizedDescription)")
+            }
+        }
+        if !failures.isEmpty {
+            powerIdleError = failures.joined(separator: "\n")
+            resumeMode = .system
         }
         await decisionLog.flush()
     }
 
-    private func setupCallbacks() {
+    func setupCallbacks() {
         sensorManager?.onSnapshot = { [weak self] snapshot in
+            guard self?.isPowerIdle == false else { return }
             self?.currentSnapshot = snapshot
             self?.sensorStatus = nil
             self?.isBufferReady = self?.sensorManager?.isBufferReady ?? false
         }
 
         sensorManager?.onMicFeatures = { [weak self] _ in
-            guard let self, !self.microphoneReady else { return }
+            guard let self, !self.isPowerIdle, self.currentMode != .system, self.microphoneError == nil,
+                  !self.microphoneReady else { return }
             self.microphoneReady = true
             guard self.modelAvailable, self.sensorManager?.isActive == true else { return }
             self.policyStatus = self.isBufferReady ? "Preparing the first prediction" : "Collecting sensor history"
@@ -286,9 +521,12 @@ public final class AppState {
         }
 
         sensorManager?.onError = { [weak self] error in
-            self?.sensorStatus = error.localizedDescription
-            self?.isBufferReady = false
-            self?.currentOutput = nil
+            guard let self, !self.isPowerIdle else { return }
+            self.noteCaptureFailure(error)
+            if self.sensorManager?.hasTelemetry != true { self.currentSnapshot = nil }
+            self.sensorStatus = error.localizedDescription
+            self.isBufferReady = false
+            self.currentOutput = nil
         }
 
         inferenceLoop?.onDecision = { [weak self] entry in
@@ -304,16 +542,21 @@ public final class AppState {
                 : "\(reason) Observe will resume automatically."
         }
         inferenceLoop?.onInference = { [weak self] output, status in
-            self?.waitingForSensors = false
-            self?.currentOutput = output
-            self?.policyStatus = status
-            self?.lastInferenceTime = Date()
-            self?.inferenceCount += 1
-            self?.averageInferenceMs = self?.modelManager?.getPerformanceStats().averageInferenceTimeMs ?? 0
+            guard let self, !self.isPowerIdle else { return }
+            self.waitingForSensors = false
+            self.currentOutput = output
+            self.policyStatus = status
+            self.lastInferenceTime = Date()
+            self.inferenceCount += 1
+            self.averageInferenceMs = self.modelManager?.getPerformanceStats().averageInferenceTimeMs ?? 0
+            if self.resumeMode == .adaptive, self.currentMode == .observe, self.adaptiveBlocker == nil {
+                self.setMode(.adaptive)
+            }
         }
 
         inferenceLoop?.onError = { [weak self] error in
-            guard let self else { return }
+            guard let self, !self.isPowerIdle else { return }
+            self.noteCaptureFailure(error)
             self.waitingForSensors = false
             let wasAdaptive = self.currentMode == .adaptive
             self.currentMode = .observe
@@ -335,45 +578,71 @@ public final class AppState {
     }
 
     func reconnectHelper() {
-        guard !helperBusy, !isCalibrating, currentMode != .adaptive else { return }
+        guard isSupportedMac, !isPowerIdle, !helperBusy, !isCalibrating, currentMode != .adaptive else { return }
         helperBusy = true
-        Task {
-            defer { helperBusy = false }
-            await refreshHelperStatus(reconnect: true)
+        helperTask = Task {
+            defer { helperBusy = false; helperTask = nil }
+            guard !Task.isCancelled else { return }
+            await refreshHelperStatus()
         }
     }
 
-    private func refreshHelperStatus(reconnect: Bool) async {
-        guard let helperClient else { return }
-        if reconnect { helperClient.reconnect() }
+    @discardableResult
+    private func refreshHelperStatus() async -> Bool {
+        guard !isPowerIdle, let helperClient else { return false }
+        helperClient.reconnect()
         do {
             let status = try await helperClient.getStatus()
+            guard !isPowerIdle, self.helperClient === helperClient else { return false }
+            try status.validateHardware()
             helperConnected = true
+            helperNeedsUpdate = false
+            helperReportsManualControl = status.manualControlActive
             if status.manualControlActive {
-                helperStatusText = "Connected. A controller is active. Return both fans to automatic before starting."
+                helperStatusText = "The fans are in manual mode. Return both fans to automatic, then click Reconnect."
             } else {
                 helperStatusText = "Connected to the local fan helper."
                 if let event = status.lastSafetyEvent { helperStatusText += "\nLast event: \(event)" }
             }
+            return true
         } catch {
+            guard !isPowerIdle, self.helperClient === helperClient else { return false }
             helperConnected = false
+            helperReportsManualControl = false
             helperStatusText = "The matching helper is unavailable. \(error.localizedDescription)"
+            do {
+                helperNeedsUpdate = try HelperInstaller.needsUpdate()
+            } catch {
+                helperNeedsUpdate = false
+                helperStatusText += "\nCould not check the installed helper policy. \(error.localizedDescription)"
+            }
+            return false
         }
     }
 
     func installHelper() {
-        guard !helperBusy, !isCalibrating, !isChangingMode, currentMode != .adaptive else { return }
+        guard isSupportedMac, !isPowerIdle, sharedModelReady, !isInitializing, !helperBusy, !helperReportsManualControl,
+              !isCalibrating, !isChangingMode, currentMode != .adaptive, let helperClient else { return }
         helperBusy = true
         helperStatusText = "Waiting for administrator approval…"
-        Task {
-            defer { helperBusy = false }
+        helperTask = Task {
+            defer { helperBusy = false; helperTask = nil }
             do {
-                if helperConnected { _ = try await helperClient?.restoreSystemControl() }
-                helperClient?.reconnect()
+                try Task.checkCancellation()
+                if helperConnected, !(try await helperClient.restoreSystemControl()) {
+                    throw MacFanError.helperCommandFailed("Automatic control was not confirmed. Installation stopped.")
+                }
+                try Task.checkCancellation()
+                helperClient.reconnect()
                 helperConnected = false
-                try await HelperInstaller.install()
-                await refreshHelperStatus(reconnect: true)
+                try await HelperInstaller.install {
+                    self.helperStatusText = "Checking the installed helper…"
+                    return await self.refreshHelperStatus()
+                }
             } catch {
+                guard !Task.isCancelled else { return }
+                helperConnected = false
+                helperReportsManualControl = false
                 helperStatusText = error.localizedDescription
                 setError(error)
             }
@@ -383,6 +652,7 @@ public final class AppState {
     // MARK: - Actions
 
     func refreshMicrophones() {
+        guard !isPowerIdle else { return }
         referenceDevices = MicrophoneDevice.available().filter { !$0.isBuiltIn }
         if !selectedReferenceID.isEmpty && !referenceDevices.contains(where: { $0.id == selectedReferenceID }) {
             selectedReferenceID = ""
@@ -391,59 +661,75 @@ public final class AppState {
     }
 
     func setMode(_ mode: OperationMode) {
-        guard !isCalibrating, !isChangingMode, !helperBusy else { return }
-        if mode == .adaptive && !canUseAdaptive {
-            let reason = modelAvailable ? "The saved room measurement is unavailable. Calibrate with the built-in mic."
-                : "Open Calibrate and measure the fans before using Adaptive."
-            setError(MacFanError.invalidSensorData(reason))
+        guard isSupportedMac, !isPowerIdle, !shuttingDown, !isInitializing, !isCalibrating, !isChangingMode, !helperBusy else { return }
+        if mode == .adaptive, let reason = adaptiveBlocker {
+            presentError(reason)
             return
         }
-        if mode == .adaptive && (!helperConnected || !isBufferReady || inferenceStopped || currentOutput == nil) {
-            setError(MacFanError.invalidSensorData("Use Observe until you see a prediction and the helper is connected. The first prediction needs about 5 seconds of sensor data."))
-            return
-        }
-        isChangingMode = true
-        Task {
+        resumeMode = .observe
+        modeTask = Task {
             defer {
                 waitingForSensors = false
-                isChangingMode = false
+                modeTask = nil
             }
+            systemControlRestored = false
             do {
                 try await inferenceLoop?.stopAndWait()
-                systemControlRestored = false
-                if helperConnected {
-                    systemControlRestored = try await helperClient?.restoreSystemControl() == true
+                try Task.checkCancellation()
+                let restartAudio = currentMode == .system || microphoneError != nil ||
+                    (inferenceStopped && !microphoneReady)
+                if mode == .system || (restartAudio && currentMode != .system) {
+                    microphoneReady = false
+                    try await sensorManager?.pauseMicrophone()
+                    try Task.checkCancellation()
+                    if mode == .system { currentMode = .system }
                 }
+                if helperConnected {
+                    guard try await helperClient?.restoreSystemControl() == true else {
+                        throw MacFanError.helperCommandFailed("Automatic fan control was not confirmed.")
+                    }
+                    systemControlRestored = true
+                }
+                try Task.checkCancellation()
                 if mode == .adaptive {
                     guard let helperClient, let personalPolicy, let sensorManager else {
                         throw MacFanError.helperConnectionFailed
                     }
                     let status = try await helperClient.getStatus()
+                    try Task.checkCancellation()
                     try status.validateAutomatic(for: personalPolicy)
                     try sensorManager.validateFreshness()
                 }
                 currentOutput = nil
+                latestDecision = nil
+                lastInferenceTime = nil
                 inferenceStopped = false
-                if modelAvailable && microphoneReady { policyStatus = "Waiting for fresh predictions" }
                 currentMode = mode
+                if mode != .system, restartAudio, let sensorManager {
+                    try await startMonitoring(sensorManager)
+                    try Task.checkCancellation()
+                }
+                if modelAvailable && microphoneReady { policyStatus = "Waiting for fresh predictions" }
                 if mode == .calibrate { refreshMicrophones() }
                 else if modelAvailable && microphoneReady && mode != .system { inferenceLoop?.start(mode: mode) }
             } catch {
-                currentMode = .observe
+                guard !Task.isCancelled else { return }
+                if currentMode != .system { currentMode = .observe }
                 currentOutput = nil
                 inferenceStopped = true
                 policyStatus = error.localizedDescription
                 setError(error)
-                await refreshHelperStatus(reconnect: true)
+                await refreshHelperStatus()
             }
         }
     }
 
     func startCalibration(probeOnly: Bool) {
-        guard currentMode == .calibrate, !isCalibrating, !isInitializing, !isChangingMode, !helperBusy,
+        guard isSupportedMac, !isPowerIdle, currentMode == .calibrate, !isCalibrating, !isInitializing,
+              !isChangingMode, !helperBusy, microphoneError == nil,
               let manager = calibrationManager, let model = modelManager, let sensors = sensorManager,
               let helper = helperClient else { return }
-        guard probeOnly || (helperConnected && sharedModelReady) else { return }
+        guard probeOnly || canCalibrate else { return }
         isCalibrating = true
         calibrationState = .idle
         calibrationMessage = "Connecting microphone…"
@@ -461,6 +747,7 @@ public final class AppState {
             defer { isCalibrating = false; calibrationTask = nil }
             do {
                 try await inferenceLoop?.stopAndWait()
+                try Task.checkCancellation()
                 currentOutput = nil
                 latestDecision = nil
                 if let profile = try await manager.startCalibration(referenceID: referenceID, probeOnly: probeOnly) {
@@ -474,7 +761,8 @@ public final class AppState {
                 calibrationState = .failed
                 calibrationMessage = error.localizedDescription
                 calibrationSessionURL = manager.sessionURL
-                if !probeOnly { await refreshHelperStatus(reconnect: true) }
+                guard !isPowerIdle, !shuttingDown else { return }
+                if !probeOnly { await refreshHelperStatus() }
                 setError(error)
             }
         }
@@ -489,9 +777,13 @@ public final class AppState {
     // MARK: - Error Handling
 
     private func setError(_ error: Error) {
-        lastError = error.localizedDescription
+        presentError(error.localizedDescription)
+    }
+
+    private func presentError(_ message: String) {
+        lastError = message
         showError = true
-        logger.error("Error: \(error.localizedDescription)")
+        logger.error("Error: \(message)")
     }
 
     func dismissError() {

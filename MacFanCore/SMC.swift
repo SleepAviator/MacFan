@@ -162,22 +162,33 @@ public final class MacHardware: @unchecked Sendable {
         }
         guard try smc.number("FNum") == 2 else { throw MacFanError.invalidSensorData("Expected two fans.") }
     }
+    /// The SMC updates the four channels together, but reads them individually.
+    /// Retry a split update once without sleeping or using an older snapshot.
+    static func readGPU(_ read: (String) throws -> Double) throws -> Double {
+        let first = try gpuKeys.map(read)
+        let missing = first.filter(TemperatureReading.isGPUPlaceholder)
+        guard let placeholder = missing.first else { return first.max()! }
+        guard missing.count < gpuKeys.count else { return placeholder }
+        let second = try gpuKeys.map(read)
+        guard !second.contains(where: TemperatureReading.isGPUPlaceholder) else { return placeholder }
+        // A split read must never hide a hot value seen in the first pass.
+        return max(first.max()!, second.max()!)
+    }
+
     public func temperatures() throws -> TemperatureReading {
         try requireSupportedModel()
-        func temperatures(_ keys: [String]) throws -> [Double] {
-            try keys.map { key in
-                let value = try smc.number(key)
-                guard value > 0, value < 125 else { throw MacFanError.invalidSensorData("Invalid temperature \(value) for \(key).") }
-                return value
-            }
+        func temperature(_ key: String) throws -> Double {
+            let value = try smc.number(key)
+            guard value > 0, value < 125 else { throw MacFanError.invalidSensorData("Invalid temperature \(value) for \(key).") }
+            return value
         }
-        let performance = try temperatures(Self.performanceKeys)
-        let efficiency = try temperatures(Self.efficiencyKeys)
-        let gpu = try temperatures(Self.gpuKeys)
+        let performance = try Self.performanceKeys.map(temperature)
+        let efficiency = try Self.efficiencyKeys.map(temperature)
+        let gpu = try Self.readGPU(temperature)
         // This board key is absent on the initial M1 Max. Never substitute a core
         // reading and label it as the case surface or manufacture a zero reading.
-        let board = try smc.contains("Tm0P") ? temperatures(["Tm0P"])[0] : nil
-        return TemperatureReading(cpuTemp: (performance + efficiency).max()!, gpuTemp: gpu.max()!,
+        let board = try smc.contains("Tm0P") ? temperature("Tm0P") : nil
+        return TemperatureReading(cpuTemp: (performance + efficiency).max()!, gpuTemp: gpu,
                                   coreTemps: performance, proximityTemp: board, efficiencyTemps: efficiency)
     }
     public func fans() throws -> FanReading {

@@ -2,11 +2,13 @@
 
 MacFan is a menu bar app that uses the built-in microphone to decide when your MacBook Pro can move more air without a noticeable increase in fan noise. If the Mac is warm and music, conversation or another computer’s fan can cover the extra sound, **Adaptive** briefly speeds up both fans above the macOS baseline. When the room quiets down, macOS takes over again.
 
-**1.0.0 · Build 21** · 14-inch MacBook Pro (2021, M1 Max, `MacBookPro18,4`) only · macOS 14 or later
+**Source · Build 28** · **DMG · 1.0.0 Build 21** · 14-inch MacBook Pro (2021, M1 Max, `MacBookPro18,4`) only · macOS 14 or later
 
 [**Download MacFan 1.0.0 (.dmg, 984 KB)**](https://github.com/SleepAviator/MacFan/releases/download/v1.0.0/MacFan-1.0.0-arm64.dmg) · [Release notes and SHA-256](https://github.com/SleepAviator/MacFan/releases/tag/v1.0.0) · [Build from source](#build-the-local-app) · [License](LICENSE)
 
 The download is ad hoc signed and has no Apple notarization. It failed the default Gatekeeper assessment. Read the [first-launch guidance](#start-here) before opening.
+
+**Battery idle is available in the [source build](#build-the-local-app) only.** The downloadable Build 21 predates automatic battery pause, the updated fan controller and the Dock icon.
 
 <p align="center">
   <img src="docs/macfan-menu-bar.png" width="401" alt="MacFan’s menu bar panel in Observe mode showing fan speeds, temperatures and a room spectrum. The room is too quiet for a boost.">
@@ -23,6 +25,18 @@ The download is ad hoc signed and has no Apple notarization. It failed the defau
 
 MacFan estimates the sound change at the microphone. You may still hear a change in pitch. Tests so far [haven’t established a cooler case](#verification-and-limits).
 
+The longer-term goal is to sustain more performance when the room can mask extra cooling. MacFan controls only fan speed. macOS manages processor clocks and power. A performance gain requires evidence that the same job completes faster or does more work per second.
+
+The source build distinguishes previews, requested RPM and measured RPM. **System** also stops the microphone. **Resume Observe with Mic** starts a fresh audio window. Use **Retry Microphone** after fixing a permission or capture error. See the [verification summary and comparison protocol](docs/verification.md).
+
+## On battery
+
+Starting in Build 28, MacFan runs only when macOS reports AC power. Launching on battery leaves the microphone off and skips setup, sensor reads, Core ML and helper connection. Unplugging during use stops those services and hands the fans back to macOS. A calibration in progress stops without replacing the saved profile.
+
+The helper independently checks power before fan control and during each active watchdog check. It keeps retrying any outstanding handback until automatic control is confirmed. Then its timer stops. The app waits for power and wake notifications without polling. A resident app still uses memory.
+
+Plugging back in starts a fresh history. A previous Adaptive session must pass the microphone, helper, thermal and sensor checks again before boosting. System stays selected if you chose it or if fan restoration failed. Start any interrupted calibration manually.
+
 ## Start here
 
 **Install from the DMG.** No Xcode is required. Verify the [release checksum](https://github.com/SleepAviator/MacFan/releases/tag/v1.0.0) and review [Apple’s guidance for downloaded apps](https://support.apple.com/en-us/102445) if macOS blocks first launch. Stop if macOS reports damage or malware.
@@ -30,9 +44,11 @@ MacFan estimates the sound change at the microphone. You may still hear a change
 If updating, select **System**, confirm automatic control and quit your previous copy. Open the DMG, drag MacFan into **Applications** and eject the disk image.
 
 1. Open MacFan from Applications and allow microphone access. Each launch starts in **Observe**.
-2. Click **Install Helper…** and approve the administrator prompt. The helper checks the exact app signature and installing account.
+2. Click **Install Helper…** and approve the administrator prompt. The helper checks the exact app signature and installing account. In development builds starting with Build 26, **Update Helper…** appears when the installed helper authorizes a different build for this account. Updating preserves your measurements.
 3. Choose **Calibrate → Built-in mic only → Start Automatic Fan Calibration**. Leave the Mac idle with the vents clear. **The first test briefly runs both fans at full speed.** Allow about three minutes plus cooldowns. Skip this step if you see **Fan measurements loaded** with a valid room measurement.
 4. Select **Open Observe**, then choose **Adaptive** after the first prediction. MacFan needs a minute of fresh readings before it can boost. Select **System** to return control to macOS. Quit to stop microphone access.
+
+**Keep the lid open.** Apple silicon laptops [disconnect the built-in microphone in hardware when the lid closes](https://support.apple.com/guide/security/secbbd20b00b/web), even with an external display connected. If MacFan reports silent audio, open the lid and wait for fresh readings. Adaptive leaves the fans with macOS until the microphone and safety checks pass again.
 
 **Privacy.** Observe and Adaptive process microphone input locally and save no audio. Calibration [saves recordings](#saved-data) on your Mac, including room audio. Cancelled, incomplete or rejected runs leave your previous profile intact. The shared Core ML model uses your local profile. Earlier listening ratings have no effect on cooling.
 
@@ -40,29 +56,39 @@ If updating, select **System**, confirm automatic control and quit your previous
 
 Twice a second, Core ML compares the microphone spectrum with the calibrated sound of the Mac’s fans at recent measured and commanded RPM. It subtracts a conservative estimate of fan power, looks for remaining sound across fan-sensitive bands and reserves 3 dB of margin. A short spike or a single loud tone cannot authorize a boost. Heat alone gives no extra speed.
 
-The recent five-second mean internal temperature or a five-second or two-minute forecast must reach 50°C. Each fan needs at least 25 RPM of room above the higher of its measured and requested automatic speeds. Small RPM fluctuations can temporarily prevent a boost while valid microphone evidence remains available. After four seconds of consistent microphone evidence, MacFan takes the smallest supported increase from that interval and checks again after the helper establishes its baseline.
+The recent five-second mean internal temperature or a five-second or two-minute forecast must reach 50°C. Each fan needs at least 25 RPM of room above the higher of its measured and requested automatic speeds. The helper establishes the automatic baseline before the app checks the room and temperatures again.
 
-Core ML and Swift independently limit the estimated rise in combined room and fan sound to **0.6 relative dB**. The additional speed is capped at eight percentage points of maximum RPM, with a gradual increase in that cap over the first 1 dB of masking beyond the reserve. The automatic sound reference stays fixed throughout the boost.
+**Earlier cooling in the updated source.** With a full minute of valid sensor history, MacFan can confirm four seconds of steady background sound while the Mac warms up. It waits for Core ML to request cooling. While macOS controls the fans, it applies the weakest masking in that interval to the current automatic fan speeds. This lets a boost start sooner when the fans are already speeding up. During the boost, the reference stays fixed so the extra fan sound cannot earn a larger increase.
 
-MacFan checks each fan’s measured speed against its last acknowledged target. Before sending a command, it also checks that the fan speed plus a 75 RPM reserve fits the 0.6 dB limit even if the room returns to the quiet calibration level before the next reading. Larger errors raise that fan’s reserve to the overshoot plus 10 RPM. The reserve shrinks by at most 2 RPM per second during a boost and resets at handback. This can reduce the available boost near a steep section of the measured fan curve.
+Core ML and Swift independently limit the estimated rise in combined room and fan sound to **0.6 relative dB**. MacFan uses this engineering target to keep the change small. Calibration measures the fan sound curve and cannot establish what you will hear. The additional speed is capped at eight percentage points of maximum RPM, with a gradual increase in that cap over the first 1 dB of masking beyond the reserve. The automatic sound reference stays fixed throughout the boost.
+
+**[Adaptive ramp-down in Build 27](docs/verification.md#adaptive-ramp-down-in-build-27).** The source build checks the latest quarter-second of sound as well as the full second. It uses the quieter estimate after subtracting the Mac’s own fans. Steady background noise can support higher speeds. When the sound fades, MacFan allows for another drop while the fans slow down. The Build 21 download still assumes a quiet room for this check.
+
+MacFan checks each fan’s measured speed against its last acknowledged target. The target plus a reserve of at least 75 RPM must fit the 0.6 dB limit. Larger errors raise that fan’s reserve to the overshoot plus 10 RPM. The reserve shrinks by at most 2 RPM per second during a boost and resets at handback.
 
 The first estimate at measured RPM above 0.6 dB returns control to macOS. An unexpected target change of more than 5 RPM also ends control.
 
-Adaptive takes the lowest supported speed from the most recent four seconds. A quieter reading lowers the limit immediately. Four seconds of stronger sound can raise it again during the same boost. Losing the mask or dropping below 25 RPM of headroom on either fan ends the boost.
+In the updated source, the app checks both measured speeds in the helper reply as well as the next sensor reading. A missing, stale or excessive reply ends the boost. The helper checks for changed targets before each write and during watchdog checks. During the automatic interval, the model refreshes its fan reference without crediting coasting rotors or shortening the sound confirmation period.
 
-MacFan ramps by up to four percentage points per second and two per decision, with a 75% ceiling on added cooling requests. System cooling can run faster. A zero proposal leaves macOS in charge. MacFan never commands a stop. The display shows the available masking, estimated sound change and acknowledged extra RPM. These are acoustic estimates. Microphone placement and a change in pitch can affect what reaches the listener.
+A lower limit takes effect on the same decision, even when the fans are still speeding up. Four seconds of stronger sound can raise the limit again during the same boost. Losing the mask or dropping below 25 RPM of headroom on either fan ends the boost.
 
-The app returns control to macOS after at most 15 seconds of boosting and waits at least five seconds after confirmed restoration to resample automatic demand. After a complete window with sustained heat of at least 25%, it can measure the room again during the last four seconds of this automatic interval. It must confirm the new limit from fresh readings. An early release requires the entire cooldown before a new room check. Firmware does not expose a separate automatic demand throughout manual operation. A rising reported target, invalid sensors, stale data, high thermal pressure or a peak at 85°C ends or prevents a boost. The helper independently checks its initial baseline, speed limits, temperature and a 17-second bound in addition to the command lease. Calibration has separate limits.
+MacFan increases targets by up to four percentage points per second and two per decision, with a 75% ceiling on added cooling requests. System cooling can run faster. A zero proposal leaves macOS in charge. MacFan never commands a stop. The display shows the available masking, estimated sound change and acknowledged extra RPM. These are acoustic estimates. Microphone placement and a change in pitch can affect what reaches the listener.
 
-The GPU channels can intermittently report a 9.2°C placeholder. MacFan displays that reading as unavailable and withholds control until valid readings return. During historical averaging it excludes the missing GPU channel from the mean. The raw diagnostic retains the original reading.
+The app returns control to macOS after at most 15 seconds of boosting and waits at least five seconds after confirmed restoration to resample automatic demand. After a complete window with sustained heat of at least 25%, it can measure the room again during the last four seconds of this automatic interval. In the [updated source](docs/verification.md#earlier-renewal-after-a-warm-start), a full minute of sensor history helps estimate sustained heat as soon as Adaptive starts or recovers. Each boost still needs fresh sound readings. An early release requires the entire cooldown before a new room check.
+
+Firmware does not expose a separate automatic demand throughout manual operation. A rising reported target, invalid sensors, stale data, high thermal pressure or a peak at 85°C ends or prevents a boost. The helper independently checks its initial baseline, speed limits, temperature and a 17-second bound in addition to the command lease. Calibration has separate limits.
+
+On the M1 Max, idle GPU intervals can leave all four temperature channels at a 9.2°C placeholder. Starting in development Build 25, each successful one-second telemetry poll can submit one 256-byte Metal buffer fill to help the GPU report a temperature on the next hardware update. System mode and serious or critical thermal pressure disable this extra work. The helper always reads the sensors independently.
+
+If only some GPU channels have updated, MacFan rereads the four together once and keeps the higher peak. An incomplete second read or a full set of placeholders leaves the GPU unavailable. MacFan excludes that channel from the historical mean, shows it as unavailable and returns control to macOS. Only a fresh, complete measurement can permit a boost. The raw diagnostic retains the original readings.
 
 ## Verification and limits
 
-Version 1.0 retains the Build 20 fan policy. In four workload-matched comparisons on the 14-inch M1 Max, the change in mean CPU temperature differed by +0.05°C and GPU temperature by −0.15°C versus automatic control. The small sample and variation across windows leave the cooling benefit unconfirmed. Additional airflow does not guarantee a cooler case.
+The Build 21 download retains the Build 20 fan policy. In four workload-matched comparisons on the 14-inch M1 Max, the change in mean CPU temperature differed by +0.05°C and GPU temperature by −0.15°C versus automatic control. The small sample and variation across windows leave the cooling benefit unconfirmed. Additional airflow does not guarantee a cooler case.
 
 Run `swift test --build-system native --scratch-path "$TMPDIR/MacFanTests"` with Xcode on macOS. Tests use simulated hardware and skip local replay cases when private data is absent. See the [model export and replay instructions](TrainingPipeline/README.md).
 
-Adaptive checks the 0.6 dB ceiling at the requested RPM and again with the overshoot reserve added. Physical speeds can still overshoot between checks. Sound at the listener can differ from the estimate. The app does not measure bottom-case temperature. Calibration audio, listener profiles, development journals and live test reports stay local.
+Adaptive checks the 0.6 dB ceiling at the requested RPM and again with the overshoot reserve added. If background sound stops abruptly, coasting fans can briefly exceed that estimate even after MacFan returns control. Sound at the listener can differ from the estimate. The app does not measure bottom-case temperature. Calibration audio, listener profiles, development journals and live test reports stay local.
 
 ## Automatic recovery
 
@@ -76,9 +102,10 @@ Adaptive waits for 60 paired samples and five seconds of fresh predictions with 
 
 Use **Show Decision Log** in Observe or Adaptive. Local files are `~/Library/Application Support/MacFan/Decisions/current.jsonl` and `previous.jsonl`, each limited to 8 MiB. These rotating logs include time, mode, summary temperatures, RPM, two forecasts, limits, and the reason for the action. They contain no audio or microphone spectra. A log write failure is shown in the app and leaves the control loop independent of disk access.
 
-- `wouldBoost` is a simulated recommendation in Observe. `preparing` indicates helper setup at the existing cooling baseline.
+- `wouldBoost` is a simulated recommendation in Observe. New logs include its rounded, guarded targets in `previewRPM`. `preparing` indicates helper setup at the existing cooling baseline.
 - Only `acknowledged` records `acknowledgedRPM` after a successful target readback. Check subsequent `actualRPM` values to see how fast the fans actually ran.
-- `measuredSpeedChangeDB` estimates the change at the current measured speeds following the previous acknowledged command. `estimatedChangeDB` predicts the new target and `guardedChangeDB` uses quiet-room power and includes both margins in `rpmReserve`. All three use the same automatic reference for the boost.
+- `measuredSpeedChangeDB` estimates the change at the current measured speeds following the previous acknowledged command. `estimatedChangeDB` predicts the new target. Both use the current room estimate.
+- `guardedChangeDB` adds both margins in `rpmReserve`. Build 27 records the masking allowed for this check in `guardedMaskingDB`, which can only be lower than or equal to `maskingBudgetDB`. Earlier builds used the quiet calibration level. All three estimates use the same automatic fan reference for the boost.
 - `paused` gives the cause of the interruption. `resumed` marks the return to normal evaluation. Neither event issues a fan command.
 - `automatic` records why the controller declined or ended an increase. `restored` confirms the helper handed control back. `failed` reports an error. No decision record proves what the listener heard.
 
@@ -92,6 +119,8 @@ open "$HOME/Applications/MacFan.app"
 ```
 
 The script stages a verified replacement and updates the same `~/Applications/MacFan.app`. It removes the temporary compiler cache and staged previous copy on success. It leaves existing beta folders alone. `MACFAN_BUILD_DIR` overrides the destination.
+
+The build renders the [blue rotor](MacFanApp/Resources/MacFanRotor.svg) into the standard and Retina icon sizes with AppKit and `iconutil`. Finder and the Dock use the [app icon](docs/macfan-dock.png) in the signed bundle. The panel header uses the same vector in color and the menu bar uses a template so macOS can adjust the tint.
 
 Set `MACFAN_RUN_TESTS=1` to test the release before installing it. The update verifies a local copy of the previous bundle without Finder metadata. The installer applies the same check to the staged app before installing the helper.
 
@@ -113,7 +142,7 @@ The helper enforces the following limits.
 
 - Accepts only status, begin-session, bounded speed and restoration requests from the approved app/user. It exposes no shell, file or arbitrary SMC operations.
 - Grants one connection exclusive control. Session IDs, increasing sequence numbers and deadlines reject stale or replayed commands. An expired session must be started again explicitly.
-- Checks temperatures every 250 ms and before commands. A required sensor failure, peak at 85°C in Adaptive or 90°C in calibration, serious/critical macOS thermal pressure, stalled fan, disconnect or two-second command expiry triggers restoration. Preparation is bounded to eight seconds and is monitored throughout.
+- During control, checks power and temperatures every 250 ms and before commands. Loss of AC power, a required sensor failure, a peak at 85°C in Adaptive or 90°C in calibration, serious or critical macOS thermal pressure, a stalled fan, disconnection or two-second command expiry triggers restoration. Preparation is bounded to eight seconds and is monitored throughout.
 - Uses the SMC's per-fan minimum/maximum RPM (read on this Mac: 1,200–5,779 and 1,200–6,241). It never alters the minimum-speed keys. Optional `Ftst` support handles firmware that exposes that control; otherwise it uses per-fan mode keys directly.
 - Checks both modes and RPM targets, allowing time for delayed controller reads. The watchdog retries restoration until automatic mode is confirmed. The helper waits up to 1.5 seconds for that confirmation before reporting pending recovery to the app. A root-owned recovery marker precedes the first write, so launchd restart can restore an interrupted session. Sleep notifications and orderly termination also request restoration. This software watchdog is not a hardware fail-safe.
 
@@ -149,6 +178,8 @@ The default uses only the built-in microphone. **Check Microphone · 30 seconds*
 - The app fits a profile after a complete, stable run. Separate Mac and reference measurements must yield a usable room comparison when both inputs were selected.
 
 Allow about three minutes plus cooldowns. Before a step below 75% on either fan, MacFan waits under system control for a peak below 80°C for up to three minutes. The helper independently stops manual calibration at 90°C. A cancellation, missing audio, failed command or telemetry error ends the sweep. The app reports any restoration failure.
+
+The updated source also waits until both automatic targets and measured speeds fit the next calibration step. If demand rises while preparing, the helper refuses a lower request. Leave macOS in control and retry when the machine is idle. Existing profiles remain usable.
 
 Background summaries use the final 15 seconds. Each controlled step must finish within 15 seconds. Both fans must settle within 150 RPM of their targets with a full second of audio at that speed. MacFan then collects ten consecutive measurements over about five seconds. An excursion resets the count.
 

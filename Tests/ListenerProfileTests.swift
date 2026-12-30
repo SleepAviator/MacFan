@@ -104,7 +104,8 @@ final class ListenerProfileTests: XCTestCase {
 
     @MainActor
     func testMissingProfileCannotEnableAdaptive() {
-        let state = AppState()
+        let state = AppState(hardwareModel: MacHardware.supportedModel)
+        state.isInitializing = false
         state.sharedModelReady = true
         state.helperConnected = true
         state.isBufferReady = true
@@ -113,6 +114,7 @@ final class ListenerProfileTests: XCTestCase {
         XCTAssertEqual(state.currentMode, .observe)
         XCTAssertNil(state.inferenceLoop)
         XCTAssertTrue(state.showError)
+        XCTAssertTrue(state.lastError?.contains("Calibrate") == true)
     }
 
     func testBuiltInOnlySweepRequiresNoVotesOrExternalMeasurements() throws {

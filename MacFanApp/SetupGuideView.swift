@@ -16,6 +16,7 @@ struct SetupGuideView: View {
              introduction: "MacFan adds airflow when the built-in microphone detects enough background sound to mask a small increase in fan noise.",
              steps: [
                 ("Start in Observe", "This version supports the 14-inch 2021 M1 Max MacBook Pro. Observe shows temperatures and fan speeds while macOS controls both fans."),
+                ("Plug in to use MacFan", "On battery, MacFan stops measuring and leaves both fans to macOS. Plugging in resumes monitoring with fresh readings. Interrupted calibrations must be restarted manually."),
                 ("Check your profile", "If fan measurements are already loaded, skip calibration. Otherwise open Calibrate to measure this Mac’s fans."),
                 ("Come back whenever you like", "You can skip this introduction or turn off automatic reminders. The ? button always opens the guide again.")
              ]),
@@ -24,7 +25,7 @@ struct SetupGuideView: View {
              steps: [
                 ("Allow access when prompted", "After you leave this guide, macOS may ask to let MacFan use your microphone. Choose Allow to enable sound measurements."),
                 ("What stays on your Mac", "Observe and Adaptive save local decision logs without audio. Calibration records the selected microphones, including room sounds. Nothing is uploaded."),
-                ("Already chose Don’t Allow?", "Open System Settings → Privacy & Security → Microphone, enable MacFan, then quit and reopen the app.")
+                ("Already chose Don’t Allow?", "Enable MacFan in System Settings → Privacy & Security → Microphone. Then choose Retry Microphone in Observe.")
              ]),
         Page(title: "Measure your fans once", icon: "waveform",
              introduction: "The built-in microphone is enough. If this Mac has a saved profile, skip this step.",
@@ -37,9 +38,9 @@ struct SetupGuideView: View {
              introduction: "Watch the first predictions in Observe before enabling fan control.",
              steps: [
                 ("Check your setup", "Open Observe. Predictions start after about five seconds. Boosts require a minute of readings."),
-                ("Install the helper", "Approve the administrator prompt for the helper that matches this build."),
-                ("Choose Adaptive", "MacFan subtracts its own fan sound from the microphone signal. Sustained room sound, music or speech can cover a small increase above macOS cooling. When the sound fades, macOS takes over."),
-                ("Stop at any time", "Choose Return to System to end fan control. Quit to stop microphone access.")
+                ("Check the helper", "In Observe, choose Install Helper or Update Helper if prompted. Approve the macOS administrator request. An update keeps your fan measurements."),
+                ("Choose Adaptive", "MacFan subtracts its own fan sound from the microphone signal. Steady background sound can cover extra cooling. As it fades, MacFan lowers the boost or returns control to macOS. The fans can take a moment to slow down."),
+                ("Stop at any time", "Choose System to return fan control to macOS and turn off the microphone. Observe turns the microphone back on.")
              ])
     ]
 

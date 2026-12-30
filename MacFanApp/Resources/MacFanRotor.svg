@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1024" height="1024" viewBox="-512 -512 1024 1024">
+  <defs>
+    <linearGradient id="blue" x1="0.08" y1="0.06" x2="0.8" y2="0.95">
+      <stop stop-color="#46CBFF"/>
+      <stop offset="0.42" stop-color="#0B93FF"/>
+      <stop offset="0.76" stop-color="#0273F2"/>
+      <stop offset="1" stop-color="#094ED6"/>
+    </linearGradient>
+    <linearGradient id="hub" x1="0.32" y1="0" x2="0.62" y2="1">
+      <stop stop-color="#25AAFF"/>
+      <stop offset="1" stop-color="#005FE6"/>
+    </linearGradient>
+    <g id="blade">
+      <path fill="url(#blue)" d="M -124 -28 C -198 -76 -289 -64 -380 -42
+        C -453 -25 -497 -70 -471 -161 C -443 -263 -310 -418 -197 -453
+        C -89 -487 -7 -417 -28 -316 C -42 -247 -83 -199 -61 -112
+        A 127 127 0 0 0 -124 -28 Z"/>
+    </g>
+  </defs>
+  <use xlink:href="#blade"/>
+  <use xlink:href="#blade" transform="rotate(90)"/>
+  <use xlink:href="#blade" transform="rotate(180)"/>
+  <use xlink:href="#blade" transform="rotate(270)"/>
+  <circle r="94" fill="url(#hub)"/>
+</svg>

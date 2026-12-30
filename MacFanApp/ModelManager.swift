@@ -15,21 +15,23 @@ public final class ModelManager: @unchecked Sendable {
     private var inferenceCount: Int = 0
     private var totalInferenceTime: TimeInterval = 0
 
-    // Neural Engine verification
-    private var neExecutionVerified = false
-
     public init() {}
 
     // MARK: - Model Loading
 
-    public func loadModel(from url: URL, computeUnits: MLComputeUnits = .cpuAndNeuralEngine) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+    private static func configuration(_ units: MLComputeUnits) -> MLModelConfiguration {
+        let config = MLModelConfiguration()
+        config.computeUnits = units
+        config.allowLowPrecisionAccumulationOnGPU = true
+        return config
+    }
+
+    @discardableResult
+    public func loadModel(from url: URL, computeUnits: MLComputeUnits = .cpuAndNeuralEngine) async throws -> URL {
+        try await withCheckedThrowingContinuation { continuation in
             modelQueue.async {
                 do {
-                    let config = MLModelConfiguration()
-                    config.computeUnits = computeUnits
-                    config.allowLowPrecisionAccumulationOnGPU = true
-
+                    let config = Self.configuration(computeUnits)
                     let compiled = url.pathExtension == "mlmodelc" ? url : try MLModel.compileModel(at: url)
                     let model = try MLModel(contentsOf: compiled, configuration: config)
                     let description = model.modelDescription
@@ -48,12 +50,7 @@ public final class ModelManager: @unchecked Sendable {
                     self.logger.info("Model loaded successfully from \(url.lastPathComponent)")
                     self.logger.info("Compute units: \(computeUnits.rawValue)")
 
-                    // Verify Neural Engine usage if requested
-                    if computeUnits == .cpuAndNeuralEngine {
-                        self.verifyNeuralEngineUsage()
-                    }
-
-                    continuation.resume()
+                    continuation.resume(returning: compiled)
                 } catch {
                     self.logger.error("Failed to load model: \(error.localizedDescription)")
                     continuation.resume(throwing: MacFanError.modelLoadFailed(error))
@@ -62,7 +59,8 @@ public final class ModelManager: @unchecked Sendable {
         }
     }
 
-    public func loadModelFromBundle(name: String = "FanPolicy", computeUnits: MLComputeUnits = .cpuAndNeuralEngine) async throws {
+    @discardableResult
+    public func loadModelFromBundle(name: String = "FanPolicy", computeUnits: MLComputeUnits = .cpuAndNeuralEngine) async throws -> URL {
         // Resolve packaged resources explicitly. SwiftPM's generated accessor can
         // trap when its original build directory no longer exists.
         let packaged = Bundle.main.resourceURL?
@@ -72,7 +70,7 @@ public final class ModelManager: @unchecked Sendable {
                 ?? Bundle.main.url(forResource: name, withExtension: "mlpackage") else {
             throw MacFanError.modelLoadFailed(NSError(domain: "MacFan", code: -1, userInfo: [NSLocalizedDescriptionKey: "Model not found in bundle"]))
         }
-        try await loadModel(from: url, computeUnits: computeUnits)
+        return try await loadModel(from: url, computeUnits: computeUnits)
     }
 
     // MARK: - Inference
@@ -126,7 +124,7 @@ public final class ModelManager: @unchecked Sendable {
                     }
 
                     // Check output shape, type and range before making a decision.
-                    let output = try ModelArrayConversion.fromMLMultiArrays(
+                    var output = try ModelArrayConversion.fromMLMultiArrays(
                         fanTargets: fanTargets,
                         ambientEstimate: ambientEstimate,
                         fanContribution: fanContribution,
@@ -134,6 +132,7 @@ public final class ModelManager: @unchecked Sendable {
                         thermalForecast: thermalForecast,
                         historySamples: input.historySamples
                     )
+                    try policy.checkRecentMasking(&output, input: input)
 
                     // Track timing
                     let elapsed = CFAbsoluteTimeGetCurrent() - startTime
@@ -155,20 +154,29 @@ public final class ModelManager: @unchecked Sendable {
         }
     }
 
-    // MARK: - Neural Engine Verification
-
-    private func verifyNeuralEngineUsage() {
-        // Note: Actual verification requires Instruments or Metal Performance Shaders
-        // This is a placeholder for the verification logic
-        // In production, you would:
-        // 1. Run inference with a known input
-        // 2. Use Instruments with Core ML template to verify NE utilization
-        // 3. Check MLModelConfiguration.computeUnits report
-        neExecutionVerified = false
-        logger.info("Neural Engine verification: configured for CPU+NE (verify with Instruments)")
+    /// Device preferences for the shared ML Program. A plan cannot establish
+    /// which device ran a particular prediction.
+    @available(macOS 14.4, *)
+    static func plannedDevices(for compiled: URL, computeUnits: MLComputeUnits = .cpuAndNeuralEngine) async throws -> String {
+        let plan = try await MLComputePlan.load(contentsOf: compiled, configuration: configuration(computeUnits))
+        guard case .program(let program) = plan.modelStructure, let main = program.functions["main"] else {
+            throw MacFanError.invalidSensorData("Core ML plan has no main program.")
+        }
+        var devices = Set<String>()
+        for op in main.block.operations where op.operatorName != "const" {
+            guard let usage = plan.deviceUsage(for: op) else {
+                devices.insert("Unassigned")
+                continue
+            }
+            switch usage.preferred {
+            case .cpu: devices.insert("CPU")
+            case .gpu: devices.insert("GPU")
+            case .neuralEngine: devices.insert("Neural Engine")
+            @unknown default: devices.insert("Other")
+            }
+        }
+        return devices.isEmpty ? "Unavailable" : devices.sorted().joined(separator: " + ")
     }
-
-    public var isNEVerified: Bool { neExecutionVerified }
 
     // MARK: - Performance Stats
 
@@ -176,23 +184,22 @@ public final class ModelManager: @unchecked Sendable {
         public let inferenceCount: Int
         public let averageInferenceTimeMs: Double
         public let lastInferenceTime: Date?
-        public let isNEVerified: Bool
     }
 
     public func getPerformanceStats() -> PerformanceStats {
-        let avgMs = inferenceCount > 0 ? (totalInferenceTime / Double(inferenceCount)) * 1000 : 0
-        return PerformanceStats(
-            inferenceCount: inferenceCount,
-            averageInferenceTimeMs: avgMs,
-            lastInferenceTime: lastInferenceTime,
-            isNEVerified: neExecutionVerified
-        )
+        modelQueue.sync {
+            PerformanceStats(inferenceCount: inferenceCount,
+                             averageInferenceTimeMs: inferenceCount > 0 ? 1000 * totalInferenceTime / Double(inferenceCount) : 0,
+                             lastInferenceTime: lastInferenceTime)
+        }
     }
 
     public func resetStats() {
-        inferenceCount = 0
-        totalInferenceTime = 0
-        lastInferenceTime = nil
+        modelQueue.sync {
+            inferenceCount = 0
+            totalInferenceTime = 0
+            lastInferenceTime = nil
+        }
     }
 }
 
@@ -262,10 +269,14 @@ final class InferenceLoopManager {
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    func stopAndWait() async throws {
+    func cancel() {
         timer?.invalidate()
         timer = nil
         stepTask?.cancel()
+    }
+
+    func stopAndWait() async throws {
+        cancel()
         await stepTask?.value
         try await releaseBoost()
     }
@@ -330,10 +341,11 @@ final class InferenceLoopManager {
                     status = reason
                     event = .automatic
                 case .boost(let targets):
-                    let percent = targets.map { "\(Int(($0 * 100).rounded()))%" }.joined(separator: " / ")
+                    let increase = zip(controller.commandRPM, controller.baselineRPM)
+                        .map { "+\($0 - $1)" }.joined(separator: " / ")
                     if mode == .observe {
                         event = .wouldBoost
-                        status = "Would boost to \(percent)"
+                        status = "Preview · \(increase) RPM vs baseline"
                     } else if !activeBoost {
                         // Establish the system baseline. Use a new inference after
                         // preparation, never issue a request based on stale sound.
@@ -347,11 +359,16 @@ final class InferenceLoopManager {
                         guard response.success else {
                             throw MacFanError.helperCommandFailed(response.error ?? "Boost rejected.")
                         }
-                        controller.didAcknowledgeCommand()
+                        try Task.checkCancellation()
+                        try validateDecision(start: start)
+                        guard let left = response.leftActualRPM, let right = response.rightActualRPM else {
+                            throw MacFanError.sensorInterrupted("Missing fan speed readback.")
+                        }
+                        try controller.didAcknowledgeCommand(actualRPM: [left, right], output: output)
                         sensors.recordCommand(left: targets[0], right: targets[1])
                         applied = targets
                         event = .acknowledged
-                        status = "Boosting to \(percent)"
+                        status = "Boost requested · \(increase) RPM vs baseline"
                     }
                 }
                 onDecision?(.init(mode: mode, event: event, reason: status, controller: controller,

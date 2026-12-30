@@ -8,6 +8,8 @@
 	<string>MacFan</string>
 	<key>CFBundleExecutable</key>
 	<string>MacFanApp</string>
+	<key>CFBundleIconFile</key>
+	<string>MacFan.icns</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.macfan.app</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -19,7 +21,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>1.0.0</string>
 	<key>CFBundleVersion</key>
-	<string>21</string>
+	<string>28</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>NSHumanReadableCopyright</key>

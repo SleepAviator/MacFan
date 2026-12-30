@@ -25,7 +25,7 @@ let package = Package(
             name: "MacFanApp",
             dependencies: ["MacFanCore"],
             path: "MacFanApp",
-            exclude: ["Info.plist", "MacFanApp.entitlements", "Resources/README.txt"],
+            exclude: ["Info.plist", "MacFanApp.entitlements", "Resources/README.txt", "Resources/MacFanRotor.svg"],
             resources: [
                 .copy("Resources/FanPolicy.mlpackage")
             ],

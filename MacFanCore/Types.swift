@@ -58,10 +58,13 @@ public struct TemperatureReading: Codable, Sendable {
         self.efficiencyTemps = efficiencyTemps
     }
 
-    // On this M1 Max all four GPU keys intermittently return the same 9.2
-    // between readings in the 70s. Preserve it in the raw diagnostic only.
+    // On the M1 Max, a raw zero plus the sensor offset reads as 9.2°C.
+    static func isGPUPlaceholder(_ value: Double) -> Bool {
+        abs(value - 9.2) <= 0.001
+    }
+
     public var hasGPUReading: Bool {
-        gpuTemp.isFinite && gpuTemp > 0 && gpuTemp < 125 && abs(gpuTemp - 9.2) > 0.001
+        gpuTemp.isFinite && gpuTemp > 0 && gpuTemp < 125 && !Self.isGPUPlaceholder(gpuTemp)
     }
 
     public var allTemps: [Double] {
@@ -86,6 +89,27 @@ public struct FanReading: Codable, Sendable {
 
     public var actualRPMs: [Int] { [leftActualRPM, rightActualRPM] }
     public var targetRPMs: [Int] { [leftTargetRPM, rightTargetRPM] }
+
+    /// Includes a coasting fan but never interprets tachometer overshoot as
+    /// a request beyond the hardware maximum.
+    public func automaticFloor(minimum: [Int], maximum: [Int]) throws -> [Int] {
+        guard minimum == [1200, 1200], maximum == [5779, 6241],
+              (0..<2).allSatisfy({ (0...maximum[$0]).contains(targetRPMs[$0]) &&
+                                  (0...maximum[$0] + 150).contains(actualRPMs[$0]) }) else {
+            throw MacFanError.invalidSensorData("Invalid automatic fan speeds or hardware limits.")
+        }
+        return (0..<2).map { i in
+            min(maximum[i], max(minimum[i], actualRPMs[i], targetRPMs[i]))
+        }
+    }
+
+    /// Once a command settles, both targets must continue to match the
+    /// controller's acknowledgement. Actual rotor speeds can lag the targets.
+    public func matchesTargets(_ expected: [Int]) -> Bool {
+        expected.count == 2 && zip(expected, targetRPMs).allSatisfy { requested, reported in
+            (0...20000).contains(requested) && (requested - 5...requested + 5).contains(reported)
+        }
+    }
 }
 
 public struct SensorSnapshot: Codable, Sendable {
@@ -125,6 +149,7 @@ public struct ModelInput: Sendable {
 public struct ModelOutput: Codable, Sendable {
     public let fanTargets: [Float]           // [left, right] normalized 0-1
     public let ambientEstimate: [Float]      // 40 mel bands
+    public internal(set) var recentMaskingDB: Float? // Short-window veto, never extra credit
     public let fanContribution: [[Float]]    // [2][40] per-fan contribution
     public let uncertainty: [Float]          // [left, right]
 
@@ -172,7 +197,30 @@ public enum ModelArrayConversion {
             guard array.dataType == .float16, array.shape.map({ $0.intValue }) == shape else {
                 throw MacFanError.invalidSensorData("Incompatible policy output.")
             }
-            let values = (0..<array.count).map { array[$0].floatValue }
+            // Every output has a singleton batch and either one vector or
+            // two fan rows. Read the half-precision storage without boxing
+            // every scalar as NSNumber. Respect row and channel padding.
+            let columns = shape.last!
+            let rows = array.count / columns
+            let values = try array.withUnsafeMutableBytes { bytes, strides in
+                let buffer = bytes.bindMemory(to: Float16.self)
+                let rowStride = strides[strides.count - 2]
+                let columnStride = strides[strides.count - 1]
+                guard rowStride >= 0, rowStride <= buffer.count || rows == 1,
+                      columnStride > 0, columnStride <= buffer.count / (columns - 1),
+                      rows == 1 || rowStride > (columns - 1) * columnStride,
+                      (rows - 1) * rowStride + (columns - 1) * columnStride < buffer.count else {
+                    throw MacFanError.invalidSensorData("Incompatible policy output strides.")
+                }
+                var result = [Float]()
+                result.reserveCapacity(rows * columns)
+                for row in 0..<rows {
+                    for column in 0..<columns {
+                        result.append(Float(buffer[row * rowStride + column * columnStride]))
+                    }
+                }
+                return result
+            }
             guard values.allSatisfy({ $0.isFinite }) else {
                 throw MacFanError.invalidSensorData("Non-finite policy output.")
             }
@@ -195,9 +243,9 @@ public enum ModelArrayConversion {
     }
 
     private static func arrayToMLMultiArray(_ array: [[Float]], shape: [Int]) throws -> MLMultiArray {
-        guard array.count == shape[1], array.allSatisfy({ row in
-            row.count == shape[2] && row.allSatisfy { Float16($0).isFinite }
-        }) else { throw MacFanError.invalidSensorData("Non-finite or incorrectly shaped model input.") }
+        guard array.count == shape[1], array.allSatisfy({ $0.count == shape[2] }) else {
+            throw MacFanError.invalidSensorData("Incorrectly shaped model input.")
+        }
         let nsShape = shape.map { NSNumber(value: $0) }
         let mlArray = try MLMultiArray(shape: nsShape, dataType: .float16)
         let ptr = mlArray.dataPointer.bindMemory(to: Float16.self, capacity: shape.reduce(1, *))
@@ -205,7 +253,9 @@ public enum ModelArrayConversion {
         var index = 0
         for row in array {
             for value in row {
-                ptr[index] = Float16(value)
+                let converted = Float16(value)
+                guard converted.isFinite else { throw MacFanError.invalidSensorData("Non-finite model input.") }
+                ptr[index] = converted
                 index += 1
             }
         }
@@ -309,7 +359,10 @@ public struct InferenceLogEntry: Codable, Sendable {
     public let estimatedChangeDB: Float?
     public let measuredSpeedChangeDB: Float?
     public let guardedChangeDB: Float?
+    public let guardedMaskingDB: Float?
     public let rpmReserve: [Int]?
+    /// Guarded Observe target after rounding. Never a hardware acknowledgement.
+    public let previewRPM: [Int]?
     public let acknowledgedRPM: [Int]?
 
     public init(mode: OperationMode, event: Event, reason: String, controller: AdaptiveController,
@@ -334,7 +387,9 @@ public struct InferenceLogEntry: Codable, Sendable {
         estimatedChangeDB = event == .acknowledged || event == .wouldBoost ? controller.estimatedChangeDB : nil
         measuredSpeedChangeDB = snapshot == nil ? nil : controller.measuredSpeedChangeDB
         guardedChangeDB = estimatedChangeDB == nil ? nil : controller.guardedChangeDB
+        guardedMaskingDB = guardedChangeDB == nil ? nil : controller.guardedMaskingDB
         rpmReserve = estimatedChangeDB == nil ? nil : controller.rpmReserve
+        previewRPM = mode == .observe && event == .wouldBoost ? controller.commandRPM : nil
         if event == .acknowledged, let applied {
             acknowledgedRPM = zip(applied, controller.policy.maxRPM).map {
                 Int((Double($0) * Double($1)).rounded())

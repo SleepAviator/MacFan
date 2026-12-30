@@ -9,7 +9,6 @@ public final class AudioFeatureExtractor: @unchecked Sendable {
     private let lock = NSLock()
     private var pending: [Float] = []
     // Configuration
-    private let sampleRate: Double
     private let fftSize: Int
     private let hopSize: Int
     private let melBandCount: Int
@@ -21,14 +20,13 @@ public final class AudioFeatureExtractor: @unchecked Sendable {
     private var imagIn: [Float]
     private var realOut: [Float]
     private var imagOut: [Float]
+    private var power: [Float]
 
     // Window function (Hann)
     private let window: [Float]
 
     // Mel filterbank
-    private let melFilterbank: [[Float]]
     private let melFilterbankFlat: [Float]
-    private let melFilterbankStride: Int
 
     // Log-energy stabilization
     private let logFloor: Float = -100.0
@@ -45,7 +43,6 @@ public final class AudioFeatureExtractor: @unchecked Sendable {
         melBandCount: Int = MacFanConstants.melBandCount,
         frameCount: Int = MacFanConstants.frameCount
     ) {
-        self.sampleRate = sampleRate
         self.fftSize = fftSize
         self.hopSize = hopSize
         self.melBandCount = melBandCount
@@ -61,6 +58,7 @@ public final class AudioFeatureExtractor: @unchecked Sendable {
         self.imagIn = [Float](repeating: 0, count: fftSize)
         self.realOut = [Float](repeating: 0, count: fftSize)
         self.imagOut = [Float](repeating: 0, count: fftSize)
+        self.power = [Float](repeating: 0, count: fftSize / 2 + 1)
 
         // Hann window
         self.window = (0..<fftSize).map { i in
@@ -68,14 +66,11 @@ public final class AudioFeatureExtractor: @unchecked Sendable {
         }
 
         // Mel filterbank
-        let (filterbank, flat, stride) = Self.createMelFilterbank(
+        self.melFilterbankFlat = Self.createMelFilterbank(
             sampleRate: sampleRate,
             fftSize: fftSize,
             melBandCount: melBandCount
         )
-        self.melFilterbank = filterbank
-        self.melFilterbankFlat = flat
-        self.melFilterbankStride = stride
 
         // Frame buffer
         self.frameBuffer = Array(repeating: Array(repeating: 0, count: melBandCount), count: frameCount)
@@ -99,15 +94,21 @@ public final class AudioFeatureExtractor: @unchecked Sendable {
         defer { lock.unlock() }
         pending.append(contentsOf: samples)
         var offset = 0
-        let bins = fftSize / 2 + 1
+        let floorPower = exp(logFloor)
         while offset + fftSize <= pending.count {
             for i in 0..<fftSize { realIn[i] = pending[offset + i] * window[i] }
             vDSP_DFT_Execute(fftSetup, &realIn, &imagIn, &realOut, &imagOut)
-            let power = (0..<bins).map { realOut[$0] * realOut[$0] + imagOut[$0] * imagOut[$0] }
-            var energies = [Float](repeating: 0, count: melBandCount)
-            vDSP_mmul(melFilterbankFlat, 1, power, 1, &energies, 1,
-                      vDSP_Length(melBandCount), 1, vDSP_Length(bins))
-            frameBuffer[bufferIndex] = energies.map { max(logFloor, log(max($0, exp(logFloor)))) }
+            for i in power.indices {
+                power[i] = realOut[i] * realOut[i] + imagOut[i] * imagOut[i]
+            }
+            // Reuse the spectrum and the current ring slot on every 10 ms hop.
+            frameBuffer[bufferIndex].withUnsafeMutableBufferPointer { energies in
+                vDSP_mmul(melFilterbankFlat, 1, power, 1, energies.baseAddress!, 1,
+                          vDSP_Length(melBandCount), 1, vDSP_Length(power.count))
+                for i in energies.indices {
+                    energies[i] = max(logFloor, log(max(energies[i], floorPower)))
+                }
+            }
             bufferIndex = (bufferIndex + 1) % frameCount
             if bufferIndex == 0 { bufferFull = true }
             offset += hopSize
@@ -124,27 +125,15 @@ public final class AudioFeatureExtractor: @unchecked Sendable {
     }
 
     private func featureMatrixUnlocked() -> [[Float]] {
-        var matrix = [[Float]](repeating: Array(repeating: 0, count: frameCount), count: melBandCount)
-
-        if bufferFull {
-            // Buffer is full, read from current index (oldest first)
-            for t in 0..<frameCount {
-                let idx = (bufferIndex + t) % frameCount
-                for m in 0..<melBandCount {
-                    matrix[m][t] = frameBuffer[idx][m]
-                }
+        // Chronological order, with leading zeros until the first full window.
+        let padding = bufferFull ? 0 : frameCount - bufferIndex
+        return (0..<melBandCount).map { band in
+            var row = [Float](repeating: 0, count: frameCount)
+            for t in padding..<frameCount {
+                row[t] = frameBuffer[(bufferIndex + t) % frameCount][band]
             }
-        } else {
-            // Buffer not full, pad with zeros at the beginning
-            let validFrames = bufferIndex
-            for t in 0..<validFrames {
-                for m in 0..<melBandCount {
-                    matrix[m][frameCount - validFrames + t] = frameBuffer[t][m]
-                }
-            }
+            return row
         }
-
-        return matrix
     }
 
     /// Reset the feature extractor state
@@ -159,7 +148,7 @@ public final class AudioFeatureExtractor: @unchecked Sendable {
 
     // MARK: - Mel Filterbank Creation
 
-    private static func createMelFilterbank(sampleRate: Double, fftSize: Int, melBandCount: Int) -> ([[Float]], [Float], Int) {
+    private static func createMelFilterbank(sampleRate: Double, fftSize: Int, melBandCount: Int) -> [Float] {
         let nyquist = sampleRate / 2.0
         let melMin = Self.hzToMel(0)
         let melMax = Self.hzToMel(nyquist)
@@ -169,20 +158,19 @@ public final class AudioFeatureExtractor: @unchecked Sendable {
             melMin + (melMax - melMin) * Double(i) / Double(melBandCount + 1)
         }
         let hzPoints = melPoints.map(Self.melToHz)
-        var filterbank = [[Float]](repeating: Array(repeating: 0, count: fftSize / 2 + 1), count: melBandCount)
+        let bins = fftSize / 2 + 1
+        var filterbank = [Float](repeating: 0, count: melBandCount * bins)
         // Slaney mel scale and area normalization, matching the Python training extractor.
         for m in 0..<melBandCount {
             let left = hzPoints[m], center = hzPoints[m + 1], right = hzPoints[m + 2]
             for k in 0...fftSize / 2 {
                 let hz = Double(k) * sampleRate / Double(fftSize)
                 let weight = max(0, min((hz - left) / (center - left), (right - hz) / (right - center)))
-                filterbank[m][k] = Float(weight * 2 / (right - left))
+                filterbank[m * bins + k] = Float(weight * 2 / (right - left))
             }
         }
 
-        // Flatten for vDSP_mmul (column-major: melBandCount x (fftSize/2+1))
-        let flat = filterbank.flatMap { $0 }
-        return (filterbank, flat, fftSize / 2 + 1)
+        return filterbank
     }
 
     private static func hzToMel(_ hz: Double) -> Double {

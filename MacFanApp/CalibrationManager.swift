@@ -89,6 +89,20 @@ public final class CalibrationManager {
     /// Probe is audio-only and never issues fan commands. Full calibration requires the helper.
     func startCalibration(referenceID: String, probeOnly: Bool) async throws -> PersonalPolicy? {
         guard !active else { throw MacFanError.calibrationFailed("Calibration is already running.") }
+        active = true
+        defer { active = false }
+        sessionURL = nil
+        // Recheck the helper before creating any session files or recording room audio.
+        // Its status may have changed since the user opened the calibration panel.
+        if !probeOnly {
+            let status = try await helper.getStatus()
+            try status.validateHardware()
+            guard !status.manualControlActive else {
+                throw MacFanError.calibrationFailed("Return both fans to automatic, then click Reconnect.")
+            }
+            _ = try Self.canStartStep([1, 1], snapshot: status.snapshot)
+        }
+        try Task.checkCancellation()
         let devices = MicrophoneDevice.available()
         guard let builtIn = devices.first(where: \.isBuiltIn) else {
             throw MacFanError.calibrationFailed("Built-in Mac microphone is unavailable.")
@@ -97,12 +111,11 @@ public final class CalibrationManager {
         guard referenceID.isEmpty || reference != nil else {
             throw MacFanError.calibrationFailed("The selected reference microphone is unavailable.")
         }
-        active = true
-        defer { active = false }
         let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("MacFan/Calibration", isDirectory: true)
         let folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
         sessionURL = folder
         var report = CalibrationSessionReport(version: reference == nil ? 4 : 3, startedAt: Date(), builtIn: builtIn, reference: reference,
             kind: probeOnly ? "microphone-check" : (reference == nil ? "built-in-fan-sweep" : "paired-fan-sweep"),
@@ -116,6 +129,7 @@ public final class CalibrationManager {
         do {
             try Task.checkCancellation()
             try await sensorManager.pauseMicrophone()
+            try Task.checkCancellation()
             // Bind each session separately; never set the system default input device.
             try await mac.start(deviceID: builtIn.id, recordingURL: folder.appendingPathComponent("mac.caf"))
             try Task.checkCancellation()
@@ -127,7 +141,6 @@ public final class CalibrationManager {
             // The lowest paired setting is shared by the left, right and combined curves.
             let span = probeOnly ? 1.0 : 1.0 / Double((reference == nil ? 2 : 3) + sweepSteps.count + 2 * (sweepSteps.count - 1))
             if !probeOnly {
-                _ = try await helper.getFanStatus()
                 guard try await helper.restoreSystemControl() else { throw MacFanError.calibrationFailed("Helper could not restore system fan control.") }
             }
             onStateChange?(.measuringAmbient, 0)
@@ -155,9 +168,7 @@ public final class CalibrationManager {
                         let speed = sweepSteps[index]
                         let base = Double(report.steps.count) * span
                         let targets = [group == "right" ? low : speed, group == "left" ? low : speed]
-                        if targets.contains(where: { $0 < 0.75 }) {
-                            try await waitForCooling(progress: base, mac: mac, phone: phone, journal: journal)
-                        }
+                        try await waitForCooling(targets: targets, progress: base, mac: mac, phone: phone, journal: journal)
                         try Task.checkCancellation()
                         onStateChange?(state, base)
                         onProgress?("Measuring left \(Int(targets[0] * 100))% · right \(Int(targets[1] * 100))%. Keep the Mac still.", base)
@@ -254,7 +265,12 @@ public final class CalibrationManager {
             report.status = error is CancellationError ? "cancelled" : "failed"
             report.error = failures.joined(separator: "\n")
             do { try saveReport(report, folder: folder) } catch { failures.append("Session report: \(error.localizedDescription)") }
-            do { try await sensorManager.resumeMicrophone() } catch { failures.append("Resume microphone: \(error.localizedDescription)") }
+            if !sensorManager.suspended {
+                // A normal user cancellation still returns to monitoring.
+                // The cancelled sweep task cannot start a fresh capture itself.
+                do { try await Task { try await sensorManager.resumeMicrophone() }.value }
+                catch { failures.append("Resume microphone: \(error.localizedDescription)") }
+            }
             onStateChange?(.failed, 0)
             throw MacFanError.calibrationFailed(failures.joined(separator: "\n"))
         }
@@ -278,24 +294,42 @@ public final class CalibrationManager {
         guard response.success else { throw MacFanError.helperCommandFailed(response.error ?? "Fan command rejected.") }
     }
 
+    /// A cool CPU alone does not mean the firmware has lowered its demand.
+    nonisolated static func canStartStep(_ targets: [Float], snapshot: SensorSnapshot) throws -> Bool {
+        let t = snapshot.temperatures
+        let values = t.allTemps + [t.proximityTemp].compactMap { $0 }
+        guard targets.count == 2, targets.allSatisfy(MacFanConstants.calibrationSweepSteps.contains),
+              t.hasGPUReading, t.allTemps.count == MacFanConstants.temperatureSensorCount,
+              values.allSatisfy({ $0.isFinite && $0 > 0 && $0 < 125 }), let peak = values.max() else {
+            throw MacFanError.invalidSensorData("Invalid calibration step or temperature readings.")
+        }
+        guard peak < MacFanConstants.thermalGuardThreshold else { throw MacFanError.thermalGuardTriggered(peak) }
+        let maximum = [5779, 6241]
+        let floor = try snapshot.fans.automaticFloor(minimum: [1200, 1200], maximum: maximum)
+        let rpm = TensorPreparator(maxRPM: maximum).normalizedToRPM(targets)
+        let cool = !targets.contains(where: { $0 < 0.75 }) || peak < MacFanConstants.calibrationCooldownLimit
+        return cool && zip(rpm, floor).allSatisfy(>=)
+    }
+
     /// Called only after the helper has confirmed a return to automatic mode.
-    private func waitForCooling(progress: Double, mac: MicrophoneCapture, phone: MicrophoneCapture?, journal: CalibrationJournal) async throws {
+    private func waitForCooling(targets: [Float], progress: Double, mac: MicrophoneCapture, phone: MicrophoneCapture?, journal: CalibrationJournal) async throws {
         let deadline = hostTime() + 180
-        let limit = MacFanConstants.calibrationCooldownLimit
+        let rpm = TensorPreparator(maxRPM: [5779, 6241]).normalizedToRPM(targets)
+        let temperature = targets.contains(where: { $0 < 0.75 }) ? " and a peak below \(Int(MacFanConstants.calibrationCooldownLimit))°C" : ""
         while hostTime() < deadline {
             try Task.checkCancellation()
             let sample = try pairedSample(phase: "cooling", targets: nil, mac: mac, phone: phone, requireTelemetry: true)
-            guard let temperatures = sample.telemetry?.temperatures, let peak = temperatures.allTemps.max() else {
-                throw MacFanError.invalidSensorData("Missing temperature during cooldown.")
+            guard let snapshot = sample.telemetry else {
+                throw MacFanError.invalidSensorData("Missing telemetry during cooldown.")
             }
-            if max(peak, temperatures.proximityTemp ?? peak) < limit { return }
+            if try Self.canStartStep(targets, snapshot: snapshot) { return }
             try await journal.append(sample)
             onLevels?(sample.mac.rmsDBFS, sample.reference?.rmsDBFS)
             onStateChange?(.cooling, progress)
-            onProgress?("macOS controls the fans. Waiting for the Mac to cool below \(Int(limit))°C. Recording continues.", progress)
+            onProgress?("macOS controls the fans. Waiting for at most \(rpm[0]) / \(rpm[1]) RPM\(temperature). Recording continues.", progress)
             try await Task.sleep(for: .seconds(1))
         }
-        throw MacFanError.calibrationFailed("The Mac stayed warm for three minutes. macOS has fan control. Try again when it is cooler.")
+        throw MacFanError.calibrationFailed("The Mac still needs more cooling after three minutes. macOS has fan control. Try again when idle.")
     }
 
     private func pairedSample(phase: String, targets: [Float]?, mac: MicrophoneCapture, phone: MicrophoneCapture?, requireTelemetry: Bool) throws -> PairedCalibrationSample {
